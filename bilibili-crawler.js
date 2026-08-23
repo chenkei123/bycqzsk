@@ -22,6 +22,7 @@ class BilibiliCrawler {
         this.loadApiUrls();
         this.loadCrawledItems();
         await this.syncCrawledItemsFromDatabase();
+        this.migrateArticleUrlsToCv(); // 后台一次性迁移，不阻塞初始化
         this.startCrawlTimer();
     }
 
@@ -130,10 +131,19 @@ class BilibiliCrawler {
         try {
             const articles = await this.fetchArticles(forcePageRefresh);
             for (const article of articles) {
-                if (!this.isItemCrawled(article.url) && !(await this.isUrlInDatabase(article.url))) {
-                    await this.addArticle(article);
-                    this.markItemAsCrawled(article.url);
-                    newCount++;
+                try {
+                    // 优先解析为专栏永久链接（read/cv）：opus 动态链接会随B站更新失效
+                    if (this.isOpusArticleUrl(article.url)) {
+                        const cvUrl = await this.resolveArticleCvUrl(article.url);
+                        if (cvUrl) article.url = cvUrl;
+                    }
+                    if (!this.isItemCrawled(article.url) && !(await this.isUrlInDatabase(article.url))) {
+                        await this.addArticle(article);
+                        this.markItemAsCrawled(article.url);
+                        newCount++;
+                    }
+                } catch (itemError) {
+                    console.warn('处理单篇专栏失败，已跳过:', itemError.message);
                 }
             }
         } catch (error) {
@@ -168,7 +178,13 @@ class BilibiliCrawler {
     }
 
     normalizeContentUrl(url) {
-        return this.normalizeBilibiliUrl(url).replace(/\/+$/, '');
+        let normalized = this.normalizeBilibiliUrl(url).replace(/\/+$/, '');
+        // B站内容链接去掉查询串与锚点，保证同一内容的链接形式统一（利于去重）
+        const contentMatch = normalized.match(/^(https?:\/\/(?:www\.)?bilibili\.com\/(?:video\/BV\w+|opus\/\d+|read\/cv\d+))/i);
+        if (contentMatch) {
+            normalized = contentMatch[1];
+        }
+        return normalized;
     }
 
     decodeHtmlEntities(text) {
@@ -423,8 +439,12 @@ class BilibiliCrawler {
                     url = this.normalizeContentUrl(`https://www.bilibili.com/video/${bvidMatch[0]}`);
                 }
             } else {
-                const opusMatch = url.match(/opus\/(\d+)/) || url.match(/read\/cv(\d+)/);
-                if (opusMatch) {
+                // 优先保留专栏永久链接（read/cv）：opus 动态链接会随B站更新失效
+                const cvMatch = url.match(/read\/cv(\d+)/i);
+                const opusMatch = url.match(/opus\/(\d+)/);
+                if (cvMatch) {
+                    url = this.normalizeContentUrl(`https://www.bilibili.com/read/cv${cvMatch[1]}`);
+                } else if (opusMatch) {
                     url = this.normalizeContentUrl(`https://www.bilibili.com/opus/${opusMatch[1]}`);
                 }
             }
@@ -704,6 +724,93 @@ class BilibiliCrawler {
         const normalizedUrl = this.normalizeContentUrl(url);
         const allItems = await videoDB.getAllVideos();
         return allItems.some(item => this.normalizeContentUrl(item.url) === normalizedUrl);
+    }
+
+    /** 文章链接是否为 opus 动态形式（会随B站更新失效，需转换为 cv 永久链接） */
+    isOpusArticleUrl(url) {
+        return /bilibili\.com\/opus\/\d+/i.test(String(url || ''));
+    }
+
+    /**
+     * 解析文章的专栏永久链接（read/cv）。
+     * cv 链接与视频的 BV 链接一样永久稳定；opus 动态编号会被B站回收/更换。
+     * 通过文章的 opus 页面提取 cv 号（走直连+代理链路）；解析失败返回 null，调用方保留原链接。
+     */
+    async resolveArticleCvUrl(opusUrl) {
+        const opusMatch = String(opusUrl || '').match(/opus\/(\d+)/);
+        if (!opusMatch) return null;
+        const html = await this.fetchText(`https://www.bilibili.com/opus/${opusMatch[1]}`, 8000);
+        if (!html) return null;
+        const cvMatch = html.match(/read\/cv(\d+)/i) || html.match(/"cv_id"\s*:\s*"?(\d+)"?/);
+        return cvMatch ? `https://www.bilibili.com/read/cv${cvMatch[1]}` : null;
+    }
+
+    /**
+     * 一次性迁移：把已入库文章的 opus 动态链接替换为专栏永久链接（read/cv）。
+     * 保留原数据 ID，分类/关系图谱的引用不受影响；解析失败的保留原链接不丢失。
+     * 后台顺序执行（每条间隔 250ms），不阻塞页面使用。
+     * 使用 localStorage['kb_article_cv_migrated_v1'] 做一次性守卫。
+     */
+    async migrateArticleUrlsToCv() {
+        if (typeof videoDB === 'undefined') return;
+        try {
+            if (localStorage.getItem('kb_article_cv_migrated_v1')) return;
+        } catch (e) { return; }
+
+        let allItems;
+        try {
+            allItems = await videoDB.getAllVideos();
+        } catch (e) {
+            console.warn('[文章链接迁移] 读取数据库失败:', e);
+            return;
+        }
+
+        const opusArticles = allItems.filter(item =>
+            item && item.type === 'article' && this.isOpusArticleUrl(item.url)
+        );
+        if (opusArticles.length === 0) {
+            try { localStorage.setItem('kb_article_cv_migrated_v1', '1'); } catch (e) {}
+            return;
+        }
+
+        console.log(`[文章链接迁移] 开始处理 ${opusArticles.length} 条 opus 文章链接`);
+        let migrated = 0;
+        let failed = 0;
+        for (const item of opusArticles) {
+            try {
+                const cvUrl = await this.resolveArticleCvUrl(item.url);
+                if (cvUrl) {
+                    // 若库中已有同链接内容（如手动添加过 cv 链接），跳过替换避免重复
+                    const existsCv = allItems.some(other => other && other.id !== item.id &&
+                        this.normalizeContentUrl(other.url) === this.normalizeContentUrl(cvUrl));
+                    if (!existsCv) {
+                        const oldUrl = this.normalizeContentUrl(item.url);
+                        await videoDB.updateVideo(item.id, { url: cvUrl });
+                        // 同步已爬取记录的键，保持去重一致
+                        if (this.crawledItems[oldUrl] !== undefined) {
+                            this.crawledItems[this.normalizeContentUrl(cvUrl)] = this.crawledItems[oldUrl];
+                            delete this.crawledItems[oldUrl];
+                        }
+                        migrated++;
+                    } else {
+                        console.warn('[文章链接迁移] 已存在同链接内容，跳过替换:', item.title);
+                    }
+                } else {
+                    failed++;
+                    console.warn('[文章链接迁移] 未解析到 cv 链接，保留原样:', item.title);
+                }
+            } catch (e) {
+                failed++;
+                console.warn('[文章链接迁移] 单条失败，保留原样:', item.title, e.message);
+            }
+            await new Promise(resolve => setTimeout(resolve, 250));
+        }
+        this.saveCrawledItems();
+        if (this.coreService && this.coreService.updateSearchIndex) {
+            try { await this.coreService.updateSearchIndex(); } catch (e) {}
+        }
+        console.log(`[文章链接迁移] 完成：成功 ${migrated} 条，未解析 ${failed} 条`);
+        try { localStorage.setItem('kb_article_cv_migrated_v1', '1'); } catch (e) {}
     }
 
     async syncCrawledItemsFromDatabase() {

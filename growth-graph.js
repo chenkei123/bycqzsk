@@ -614,19 +614,26 @@
         var c1x = midX, c1y = p1.y;
         var c2x = midX, c2y = p2.y;
 
-        ctx.strokeStyle = edge.color || EDGE_COLOR_PRESETS[0];
-        ctx.lineWidth = 2;
+        // 候选边（自动扫描待确认）：琥珀色虚线与正式边区分
+        // 扫描边线宽按权重映射（约每 3 分加粗 1px，上限 5px），手动边保持 2px
+        var isCandidate = edge._candidate === true;
+        ctx.strokeStyle = isCandidate ? 'rgba(245, 158, 11, 0.8)' : (edge.color || EDGE_COLOR_PRESETS[0]);
+        ctx.lineWidth = (edge._scanMeta && typeof edge._scanMeta.score === 'number')
+            ? Math.min(5, 2 + Math.floor(edge._scanMeta.score / 3))
+            : 2;
         ctx.lineCap = 'round';
+        if (isCandidate) ctx.setLineDash([8, 6]);
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
         ctx.bezierCurveTo(c1x, c1y, c2x, c2y, p2.x, p2.y);
         ctx.stroke();
+        if (isCandidate) ctx.setLineDash([]);
 
         // 箭头（仅在进度接近 1 时绘制）
         if (progress > 0.95) {
             var angle = Math.atan2(p2.y - c2y, p2.x - c2x);
             var arrowSize = 8;
-            ctx.fillStyle = edge.color || EDGE_COLOR_PRESETS[0];
+            ctx.fillStyle = isCandidate ? 'rgba(245, 158, 11, 0.8)' : (edge.color || EDGE_COLOR_PRESETS[0]);
             ctx.beginPath();
             ctx.moveTo(p2.x, p2.y);
             ctx.lineTo(p2.x - arrowSize * Math.cos(angle - Math.PI / 6),
@@ -1859,7 +1866,7 @@
         });
 
         // ===== 关联关系图谱：导入/保存 =====
-        // 从关系图谱导入：加载 videoDB 节点 + 自动扫描关系
+        // 从关系图谱导入：加载 videoDB 节点 + 已保存关系（自动扫描已独立为「自动扫描关联」入口）
         var importRelationsBtn = document.getElementById('gg-import-relations');
         if (importRelationsBtn) {
             importRelationsBtn.addEventListener('click', function () {
@@ -2188,8 +2195,8 @@
     // ===== 关联关系图谱：导入/保存方法 =====
 
     /**
-     * 从关系图谱导入：加载 videoDB 所有节点 + 自动扫描关系
-     * 复用关系图谱的 detectRelation 逻辑，将结果导入生长线
+     * 从关系图谱导入：加载 videoDB 所有节点 + 已保存的手动关系
+     * 自动扫描已重构为独立的「自动扫描关联」入口（见 App._scanRelations）
      */
     TopBar.prototype._importFromRelationsGraph = function () {
         var self = this;
@@ -2232,7 +2239,7 @@
                 nodeMap[videos[i].id] = node;
             }
 
-            // 构建边：优先使用已保存的关系，缺失的自动扫描
+            // 构建边：仅加载已保存的手动关系（缺失的关联改由「自动扫描关联」入口按需补充）
             var newEdges = [];
             var existingPairs = {};
 
@@ -2257,36 +2264,7 @@
                 }
             }
 
-            // 2. 自动扫描缺失的关系（同类型节点之间）
-            // 复用关系图谱的 detectRelation 逻辑
-            var scannedCount = 0;
-            for (var a = 0; a < videos.length; a++) {
-                for (var b = a + 1; b < videos.length; b++) {
-                    var vA = videos[a], vB = videos[b];
-                    // 只扫同类型：优先用 type 字段，缺失时根据 URL 判断
-                    var typeA = vA.type || detectContentTypeFromUrl(vA.url);
-                    var typeB = vB.type || detectContentTypeFromUrl(vB.url);
-                    if (typeA !== typeB) continue;
-
-                    var pair1 = vA.id + '|' + vB.id;
-                    var pair2 = vB.id + '|' + vA.id;
-                    if (existingPairs[pair1] || existingPairs[pair2]) continue;
-
-                    var relation = self._detectRelationInline(vA, vB);
-                    if (relation) {
-                        newEdges.push({
-                            id: 'edge_scan_' + Date.now() + '_' + scannedCount,
-                            source: vA.id,
-                            target: vB.id,
-                            note: relation,
-                            color: EDGE_COLOR_PRESETS[newEdges.length % EDGE_COLOR_PRESETS.length],
-                            createdAt: Date.now()
-                        });
-                        existingPairs[pair1] = true;
-                        scannedCount++;
-                    }
-                }
-            }
+            // ===== 自动扫描已从此处移除：需要补扫时使用顶栏「自动扫描关联」（开发者模式） =====
 
             // 清空当前 store 并加载
             self.store.state.nodes = newNodes;
@@ -2303,7 +2281,7 @@
             self._dataSource = 'master';
             self._updateDataSourceUI();
             if (self._app) self._app._showHint(
-                '已导入 ' + newNodes.length + ' 节点、' + newEdges.length + ' 关系（其中扫描新增 ' + scannedCount + '）', 3000
+                '已导入 ' + newNodes.length + ' 节点、' + newEdges.length + ' 条已保存关系', 3000
             );
         }).catch(function (err) {
             console.error('从关系图谱导入失败:', err);
@@ -2547,8 +2525,8 @@
      * 保存为总图谱
      */
     TopBar.prototype._saveAsMasterGraph = function () {
-        // 过滤掉自动扫描产生的边（防御性保证落盘无自动边）
-        var cleanEdges = this.store.state.edges.filter(function(e) { return !e._isAuto; });
+        // 过滤掉扫描相关边：候选边（未采纳）不落盘；已采纳扫描边（_scanMeta）不进总图谱
+        var cleanEdges = this.store.state.edges.filter(function(e) { return !e._isAuto && !e._candidate && !e._scanMeta; });
         var data = {
             nodes: this.store.state.nodes.map(function (n) {
                 // 清理运行时的 parentIds/childIds（可由 edges 重建）
@@ -2580,8 +2558,8 @@
         // 深拷贝节点和边数据，确保序列化时不受引用影响
         var nodesCopy = JSON.parse(JSON.stringify(this.store.state.nodes));
         var edgesCopy = JSON.parse(JSON.stringify(this.store.state.edges));
-        // 过滤掉自动扫描产生的边（防御性保证落盘无自动边）
-        edgesCopy = edgesCopy.filter(function(e) { return !e._isAuto; });
+        // 候选边不落盘；已采纳扫描边带 _scanMeta 随节点图谱保存（不进 IndexedDB 手动关系库）
+        edgesCopy = edgesCopy.filter(function(e) { return !e._isAuto && !e._candidate; });
         var data = {
             centerNodeId: this._nodeCenterId,
             nodes: nodesCopy,
@@ -2666,8 +2644,8 @@
     App.prototype._init = function () {
         var self = this;
 
-        // 一次性清理历史自动扫描关系
-        this._cleanupAutoScanEdges();
+        // 清除旧版自动扫描的一次性守卫键（历史 _isAuto 边已在此前版本清理完毕）
+        try { localStorage.removeItem('kb_autoscan_cleaned_v1'); } catch (e) {}
 
         // 设置状态提示
         this.statusHint = document.getElementById('gg-status-hint');
@@ -2966,220 +2944,61 @@
         });
     };
 
-    /**
-     * 一次性清理历史自动扫描关系（_isAuto 边）
-     * 遍历 localStorage 中的 gg_master_graph 和 gg_node_graph_* 键，
-     * 解析后过滤掉 _isAuto 为 true 的边，回写。
-     * 使用 localStorage['kb_autoscan_cleaned_v1'] 做一次性守卫。
-     */
-    App.prototype._cleanupAutoScanEdges = function () {
-        var guardKey = 'kb_autoscan_cleaned_v1';
-        try {
-            if (localStorage.getItem(guardKey)) return; // 已清理过
-        } catch (e) { return; }
+    /* ========================================================
+     * 自动扫描关联（共用算法）：核心算法在 scan-core.js（KBScanCore），
+     * 与关系图谱页共用；生长线页面不提供扫描入口，_scanRelations 仅作算法接入点。
+     * 已采纳扫描边带 _scanMeta 溯源，随节点图谱/本地草稿保存，
+     * 不进 IndexedDB 手动关系库、不进总图谱。
+     * ======================================================== */
 
-        var keysToClean = [];
-        try {
-            for (var i = 0; i < localStorage.length; i++) {
-                var key = localStorage.key(i);
-                if (key === 'gg_master_graph' || (key && key.indexOf('gg_node_graph_') === 0)) {
-                    keysToClean.push(key);
-                }
-            }
-        } catch (e) {
-            console.warn('[cleanupAutoScan] 遍历 localStorage 失败:', e);
-        }
-
-        var cleanedCount = 0;
-        keysToClean.forEach(function(key) {
-            try {
-                var raw = localStorage.getItem(key);
-                if (!raw) return;
-                var data = JSON.parse(raw);
-                if (data && Array.isArray(data.edges) && data.edges.length > 0) {
-                    var before = data.edges.length;
-                    data.edges = data.edges.filter(function(e) { return e._isAuto !== true; });
-                    var after = data.edges.length;
-                    if (after < before) {
-                        cleanedCount += (before - after);
-                        localStorage.setItem(key, JSON.stringify(data));
-                        console.log('[cleanupAutoScan] 清理 ' + key + '：移除 ' + (before - after) + ' 条自动边');
-                    }
-                }
-            } catch (e) {
-                console.warn('[cleanupAutoScan] 处理 ' + key + ' 失败:', e);
-            }
-        });
-
-        if (cleanedCount > 0) {
-            console.log('[cleanupAutoScan] 共清理 ' + cleanedCount + ' 条历史自动扫描关系');
-        }
-
-        try {
-            localStorage.setItem(guardKey, '1');
-        } catch (e) {}
+    App.prototype._isDevMode = function () {
+        try { return localStorage.getItem('developerMode') === 'true'; } catch (e) { return false; }
     };
 
     /**
-     * 倒排索引自动扫描算法（用于生长线实时构建）
-     * 与关系图谱的算法保持一致
+     * 执行自动扫描（星形：当前节点 ↔ 范围内其他节点），返回候选边数组（尚未加入 store）
+     * 算法主体在 scan-core.js（KBScanCore），与关系图谱页共用
      */
-    App.prototype._scanWithInvertedIndexForGrowth = function (nodes, existingPairs) {
-        var SCAN_CFG = {
-            minWordLength: 2,
-            maxDFRatio: 0.3,
-            minDF: 2,
-            topN: 50,
-manualStopWords: ['硬核战双', '硬核战双（文字版）', '潮声回响', '战双帕弥什', '战双', '鸣潮'],
-forceKeepWords: ['硬核战双', '硬核战双（文字版）', '潮声回响']
-        };
-
-        var totalNodes = nodes.length;
-        if (totalNodes === 0) return [];
-
-        // 分词函数
-        function tokenizeNode(node) {
-            var text = '';
-            if (node.title) text += node.title + ' ';
-            if (node._desc) text += node._desc + ' ';
-            if (node._tags) {
-                var tags = Array.isArray(node._tags) ? node._tags : String(node._tags).split(',');
-                for (var ti = 0; ti < tags.length; ti++) {
-                    text += String(tags[ti]).trim() + ' ';
+    App.prototype._scanRelations = function (config, centerId) {
+        if (!this._isDevMode() || !centerId) return [];
+        if (typeof KBScanCore === 'undefined') return [];
+        var result = KBScanCore.scanRelations(this.store.state.nodes, this.store.state.edges, centerId, {
+            sameTypeOnly: config.sameTypeOnly,
+            maxHops: config.maxHops,
+            minScore: config.minScore,
+            topN: config.topN,
+            stopWords: config.stopWords
+        });
+        var cfgEcho = result.cfg || {};
+        var now = Date.now();
+        var out = [];
+        var candidates = result.candidates || [];
+        for (var i = 0; i < candidates.length; i++) {
+            var c = candidates[i];
+            out.push({
+                id: 'edge_scan_' + now + '_' + i,
+                source: c.source,
+                target: c.target,
+                note: c.label,
+                color: EDGE_COLOR_PRESETS[i % EDGE_COLOR_PRESETS.length],
+                createdAt: now,
+                _candidate: true,
+                _scanMeta: {
+                    scannedAt: now,
+                    score: c.score,
+                    centerNodeId: centerId,
+                    commonTags: c.commonTags,
+                    commonWords: c.commonWords,
+                    config: {
+                        sameTypeOnly: cfgEcho.sameTypeOnly,
+                        maxHops: cfgEcho.maxHops,
+                        minScore: cfgEcho.minScore,
+                        topN: cfgEcho.topN
+                    }
                 }
-            }
-            text = text.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ');
-            var words = [];
-            var parts = text.split(/\s+/);
-            for (var pi = 0; pi < parts.length; pi++) {
-                var part = parts[pi];
-                if (!part) continue;
-                if (/^[a-z0-9]+$/.test(part)) {
-                    if (part.length >= SCAN_CFG.minWordLength) words.push(part);
-                    continue;
-                }
-                for (var ci = 0; ci < part.length - 1; ci++) {
-                    words.push(part.substr(ci, 2));
-                }
-                for (var ci2 = 0; ci2 < part.length - 2; ci2++) {
-                    words.push(part.substr(ci2, 3));
-                }
-            }
-            var stopSet = new Set(SCAN_CFG.manualStopWords);
-            var forceSet = new Set(SCAN_CFG.forceKeepWords);
-            words = words.filter(function (w) {
-                if (forceSet.has(w)) return true;
-                if (stopSet.has(w)) return false;
-                return true;
             });
-            var unique = [];
-            var seen = {};
-            for (var wi = 0; wi < words.length; wi++) {
-                if (!seen[words[wi]]) { seen[words[wi]] = true; unique.push(words[wi]); }
-            }
-            return unique;
         }
-
-        // 构建倒排索引
-        var nodeWords = {};
-        var index = {};
-        for (var i = 0; i < nodes.length; i++) {
-            var node = nodes[i];
-            var words = tokenizeNode(node);
-            nodeWords[node.id] = words;
-            for (var wi = 0; wi < words.length; wi++) {
-                var word = words[wi];
-                if (!index[word]) index[word] = [];
-                if (index[word].indexOf(node.id) < 0) index[word].push(node.id);
-            }
-        }
-
-        // 过滤普遍词和稀有词，计算 IDF
-        var forceSet = new Set(SCAN_CFG.forceKeepWords);
-        var filteredIndex = {};
-        var idfMap = {};
-        for (var w in index) {
-            if (!Object.prototype.hasOwnProperty.call(index, w)) continue;
-            var df = index[w].length;
-            if (forceSet.has(w)) {
-                filteredIndex[w] = index[w];
-                idfMap[w] = Math.log(totalNodes / Math.max(df, 1));
-                continue;
-            }
-            if (totalNodes > 1 && df / totalNodes > SCAN_CFG.maxDFRatio) continue;
-            if (df < SCAN_CFG.minDF) continue;
-            filteredIndex[w] = index[w];
-            idfMap[w] = Math.log(totalNodes / Math.max(df, 1));
-        }
-
-        // 构建 nodeMap
-        var nodeMap = {};
-        for (var ni2 = 0; ni2 < nodes.length; ni2++) {
-            nodeMap[nodes[ni2].id] = nodes[ni2];
-        }
-
-        // 对每个节点，通过倒排索引查找命中节点
-        var newEdges = [];
-        for (var i2 = 0; i2 < nodes.length; i2++) {
-            var n = nodes[i2];
-            var nWords = nodeWords[n.id] || [];
-            if (nWords.length === 0) continue;
-
-            var scoreMap = {};
-            for (var wi2 = 0; wi2 < nWords.length; wi2++) {
-                var word = nWords[wi2];
-                var postings = filteredIndex[word];
-                if (!postings) continue;
-                var idf = idfMap[word] || 1;
-                for (var pi2 = 0; pi2 < postings.length; pi2++) {
-                    var otherId = postings[pi2];
-                    if (otherId === n.id) continue;
-                    var otherNode = nodeMap[otherId];
-                    if (!otherNode) continue;
-                    if (n._type && otherNode._type && n._type !== otherNode._type) continue;
-
-                    var pair = n.id + '|' + otherId;
-                    var pairRev = otherId + '|' + n.id;
-                    if (existingPairs[pair] || existingPairs[pairRev]) continue;
-
-                    if (!scoreMap[otherId]) {
-                        scoreMap[otherId] = { score: 0, commonWords: [] };
-                    }
-                    scoreMap[otherId].score += idf;
-                    if (scoreMap[otherId].commonWords.indexOf(word) < 0) {
-                        scoreMap[otherId].commonWords.push(word);
-                    }
-                }
-            }
-
-            var scored = [];
-            for (var oid in scoreMap) {
-                if (Object.prototype.hasOwnProperty.call(scoreMap, oid)) {
-                    scored.push({ id: oid, score: scoreMap[oid].score, commonWords: scoreMap[oid].commonWords });
-                }
-            }
-            scored.sort(function (a, b) { return b.score - a.score; });
-
-            var limit = Math.min(SCAN_CFG.topN, scored.length);
-            for (var si2 = 0; si2 < limit; si2++) {
-                var item = scored[si2];
-                var pair2 = n.id + '|' + item.id;
-                var pairRev2 = item.id + '|' + n.id;
-                if (existingPairs[pair2] || existingPairs[pairRev2]) continue;
-
-                newEdges.push({
-                    source: n.id,
-                    target: item.id,
-                    label: item.commonWords.length > 0
-                        ? '共同词: ' + item.commonWords.slice(0, 5).join('、')
-                        : '关联'
-                });
-                existingPairs[pair2] = true;
-                existingPairs[pairRev2] = true;
-            }
-        }
-
-        return newEdges;
+        return out;
     };
 
     /**
@@ -3346,7 +3165,8 @@ forceKeepWords: ['硬核战双', '硬核战双（文字版）', '潮声回响']
     App.prototype._saveData = function () {
         var data = {
             nodes: this.store.state.nodes,
-            edges: this.store.state.edges
+            // 候选边（未采纳的扫描结果）仅当前会话有效，不写入本地草稿
+            edges: this.store.state.edges.filter(function (e) { return !e._candidate; })
         };
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(data));

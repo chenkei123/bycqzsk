@@ -271,9 +271,84 @@
             background-color: var(--bg-primary);
             padding: 2px 6px;
             border-radius: 10px;
+            border: 1px solid transparent;
             font-size: 10px;
             white-space: nowrap;
             z-index: 15;
+            cursor: pointer;
+        }
+
+        .edge-label:hover {
+            border-color: rgba(245, 158, 11, 0.6);
+            color: #fbbf24;
+        }
+
+        /* 自动扫描关联：候选边（琥珀色虚线）与权重线粗 */
+        .edge-candidate {
+            background: repeating-linear-gradient(90deg, rgba(245, 158, 11, 0.85) 0 10px, transparent 10px 17px);
+        }
+
+        .scan-tip {
+            font-size: 12px;
+            color: var(--text-muted, #8b8fa3);
+            background: rgba(245, 158, 11, 0.08);
+            border: 1px solid rgba(245, 158, 11, 0.25);
+            border-radius: 6px;
+            padding: 8px 10px;
+            line-height: 1.6;
+            margin-bottom: 8px;
+        }
+
+        .scan-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 8px 10px;
+            margin-bottom: 6px;
+            background: var(--bg-secondary, rgba(255, 255, 255, 0.03));
+            border: 1px dashed rgba(245, 158, 11, 0.45);
+            border-radius: 6px;
+        }
+
+        .scan-row input[type="checkbox"] {
+            accent-color: #f59e0b;
+            flex-shrink: 0;
+        }
+
+        .scan-row-main {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .scan-row-titles {
+            font-size: 13px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .scan-row-meta {
+            font-size: 11px;
+            color: var(--text-muted, #8b8fa3);
+            margin-top: 2px;
+        }
+
+        #scan-candidate-bar {
+            position: fixed;
+            bottom: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: var(--bg-primary, #1e2130);
+            border: 1px solid rgba(245, 158, 11, 0.5);
+            border-radius: 8px;
+            padding: 8px 14px;
+            font-size: 13px;
+            color: #fbbf24;
+            z-index: 500;
+            display: none;
+            align-items: center;
+            gap: 10px;
+            white-space: nowrap;
         }
 
         .modal {
@@ -582,6 +657,7 @@
                 <button id="clear-all-btn" class="btn btn-secondary">清空图谱</button>
                 <button id="save-graph-btn" class="btn btn-secondary">保存图谱</button>
                 <button id="load-graph-btn" class="btn btn-secondary">加载图谱</button>
+                <button id="auto-scan-btn" class="btn btn-secondary" style="display:none;">自动扫描关联</button>
                 <button id="show-master-graph-btn" class="btn btn-secondary">显示总关系图谱</button>
                 <button id="edit-in-growth-btn" class="btn btn-secondary" style="display:none;">在生长线中编辑</button>
                 <span style="margin-left:16px;border-left:1px solid var(--border-color);padding-left:16px;display:inline-flex;align-items:center;gap:6px;">
@@ -700,9 +776,102 @@
         </div>
     </div>
 
+    <!-- 编辑关系弹窗（点击连线上的标签打开） -->
+    <div id="edge-edit-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">编辑关系</h2>
+                <span class="close" id="edge-edit-close">&times;</span>
+            </div>
+            <div id="edge-edit-info" style="font-size:12px;color:var(--text-muted,#8b8fa3);margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
+            <div class="form-group">
+                <label for="edge-edit-label">关系标签（共同标签等）</label>
+                <input type="text" id="edge-edit-label" placeholder="输入新的关系标签">
+            </div>
+            <div class="form-actions">
+                <button type="button" id="edge-edit-delete" class="btn btn-secondary" style="color:#ef4444;">删除关系</button>
+                <button type="button" id="edge-edit-cancel" class="btn btn-secondary">取消</button>
+                <button type="button" id="edge-edit-save" class="btn btn-primary">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 自动扫描关联配置弹窗（入口在「当前节点关系」面板，管理员可见） -->
+    <div id="scan-config-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">自动扫描关联配置</h2>
+                <span class="close" id="scan-config-close">&times;</span>
+            </div>
+            <form id="scan-config-form" onsubmit="return false;">
+                <div class="form-group">
+                    <label for="scan-same-type">类型范围</label>
+                    <select id="scan-same-type">
+                        <option value="same" selected>仅同类型（视频↔视频 / 文章↔文章）</option>
+                        <option value="cross">允许跨类型</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="scan-hops">跳数（从当前节点沿现有连线扩展）</label>
+                    <select id="scan-hops">
+                        <option value="1" selected>1 跳（当前节点 + 直接关联）</option>
+                        <option value="2">2 跳</option>
+                        <option value="3">3 跳</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="scan-min-score">相似度阈值（低于此分的候选不显示）</label>
+                    <input type="number" id="scan-min-score" min="0" step="0.5" value="0">
+                </div>
+                <div class="form-group">
+                    <label for="scan-topn">当前节点最多候选（topN）</label>
+                    <input type="number" id="scan-topn" min="1" max="200" value="50">
+                </div>
+                <div class="form-group">
+                    <label for="scan-stopwords">额外禁用词（可选，与内置禁用词叠加；逗号/空格分隔）</label>
+                    <input type="text" id="scan-stopwords" placeholder="内置已含：硬核战双、考据、赏析等；此处可补充">
+                </div>
+                <div class="scan-tip">
+                    扫描「当前节点」（左侧点击查看关系的节点）与范围内其他节点的关系。共同标签为主要信号，描述完整词共现为辅助信号——不切词、不断章取义；纯数字与禁用词（内置+此处补充）不参与计分。结果先以琥珀色虚线候选展示，权重越高线越粗、边标签带「权重n」；采纳后转为正式关系并随关系图谱保存，可在「当前节点关系」面板中编辑。
+                </div>
+                <div class="form-actions">
+                    <button type="button" id="scan-config-cancel" class="btn btn-secondary">取消</button>
+                    <button type="button" id="scan-start" class="btn btn-primary">开始扫描</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 扫描结果弹窗（候选确认） -->
+    <div id="scan-result-modal" class="modal">
+        <div class="modal-content" style="width:90%;max-width:640px;">
+            <div class="modal-header">
+                <h2 class="modal-title">扫描结果 · 候选关系</h2>
+                <span class="close" id="scan-result-close">&times;</span>
+            </div>
+            <div id="scan-result-info" style="font-size:12px;color:var(--text-muted,#8b8fa3);padding:0 0 8px;"></div>
+            <div id="scan-result-list" style="max-height:46vh;overflow-y:auto;"></div>
+            <div class="form-actions" style="margin-top:12px;">
+                <span id="scan-result-count" style="font-size:12px;color:var(--text-muted,#8b8fa3);flex:1;"></span>
+                <button type="button" id="scan-clear-all" class="btn btn-secondary" style="color:#ef4444;">清空候选</button>
+                <button type="button" id="scan-adopt-all" class="btn btn-secondary">全部采纳</button>
+                <button type="button" id="scan-adopt-selected" class="btn btn-primary">采纳勾选</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 候选边操作条（存在待确认候选时显示） -->
+    <div id="scan-candidate-bar">
+        <span>候选关系 <span id="scan-candidate-count">0</span> 条</span>
+        <button type="button" class="btn btn-sm btn-secondary" id="scan-candidate-view">查看列表</button>
+        <button type="button" class="btn btn-sm btn-primary" id="scan-candidate-adopt">采纳全部</button>
+        <button type="button" class="btn btn-sm btn-secondary" id="scan-candidate-clear" style="color:#ef4444;">清空候选</button>
+    </div>
+
     <script src="models.js"></script>
     <script src="db.js"></script>
     <script src="core.js"></script>
+    <script src="scan-core.js"></script>
     <script>
         class RelationsGraph {
             constructor() {
@@ -755,6 +924,8 @@
                 // 从 IndexedDB 恢复持久化的关系数据（作为 localStorage 被清理后的双保险）
                 await this.restoreEdgesFromIndexedDB();
                 this.updateAdminUI();
+                this.initAutoScan();
+                this.initEdgeEdit();
             }
 
             updateAdminUI() {
@@ -1641,6 +1812,362 @@
                     .replace(/'/g, '&#39;');
             }
 
+            // ===== 点击连线标签编辑/删除关系 =====
+
+            initEdgeEdit() {
+                var modal = document.getElementById('edge-edit-modal');
+                if (!modal) return;
+                var self = this;
+                var closeBtn = document.getElementById('edge-edit-close');
+                var cancelBtn = document.getElementById('edge-edit-cancel');
+                var saveBtn = document.getElementById('edge-edit-save');
+                var deleteBtn = document.getElementById('edge-edit-delete');
+                var inputEl = document.getElementById('edge-edit-label');
+
+                function close() {
+                    modal.style.display = 'none';
+                    self._editingEdgeId = null;
+                }
+
+                if (closeBtn) closeBtn.addEventListener('click', close);
+                if (cancelBtn) cancelBtn.addEventListener('click', close);
+                modal.addEventListener('click', function (e) {
+                    if (e.target === modal) close();
+                });
+                if (inputEl) inputEl.addEventListener('keydown', function (e) {
+                    if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (saveBtn) saveBtn.click();
+                    }
+                });
+                if (saveBtn) saveBtn.addEventListener('click', function () {
+                    if (!inputEl || !self._editingEdgeId) { close(); return; }
+                    var edge = self.edges.find(function (e) { return e.id === self._editingEdgeId; });
+                    if (!edge) { close(); return; }
+                    var newLabel = inputEl.value.trim();
+                    if (!newLabel) {
+                        alert('关系标签不能为空');
+                        return;
+                    }
+                    edge.label = newLabel;
+                    edge.note = newLabel;
+                    self.saveGraph();
+                    self.renderGraph();
+                    if (self.currentCenterNodeId) self.renderNodeRelations(self.currentCenterNodeId);
+                    close();
+                });
+                if (deleteBtn) deleteBtn.addEventListener('click', function () {
+                    if (!self._editingEdgeId) return;
+                    var edge = self.edges.find(function (e) { return e.id === self._editingEdgeId; });
+                    if (!confirm('确定要删除这条关系吗？' + (edge && edge.label ? ('\n' + edge.label) : ''))) return;
+                    self.edges = self.edges.filter(function (e) { return e.id !== self._editingEdgeId; });
+                    self.saveGraph();
+                    self.renderGraph();
+                    if (self.currentCenterNodeId) self.renderNodeRelations(self.currentCenterNodeId);
+                    close();
+                });
+            }
+
+            openEdgeEdit(edgeId) {
+                var modal = document.getElementById('edge-edit-modal');
+                if (!modal) return;
+                var edge = this.edges.find(function (e) { return e.id === edgeId; });
+                if (!edge) return;
+                this._editingEdgeId = edgeId;
+                var sNode = this.nodes.find(n => n.id === edge.source);
+                var tNode = this.nodes.find(n => n.id === edge.target);
+                var info = document.getElementById('edge-edit-info');
+                if (info) {
+                    info.textContent = (sNode ? sNode.title : '?') + '  ↔  ' + (tNode ? tNode.title : '?');
+                    info.title = info.textContent;
+                }
+                var input = document.getElementById('edge-edit-label');
+                if (input) input.value = edge.label || '';
+                modal.style.display = 'block';
+                if (input) input.focus();
+            }
+
+            // ===== 自动扫描关联（共用算法在 scan-core.js，管理员可见） =====
+
+            initAutoScan() {
+                this._scanAddedVisibleIds = [];
+                var scanBtn = document.getElementById('auto-scan-btn');
+                if (scanBtn && this.isDeveloper) scanBtn.style.display = 'inline-block';
+                if (scanBtn) scanBtn.addEventListener('click', () => this.openScanConfig());
+
+                var cfgModal = document.getElementById('scan-config-modal');
+                var cfgClose = document.getElementById('scan-config-close');
+                var cfgCancel = document.getElementById('scan-config-cancel');
+                var scanStart = document.getElementById('scan-start');
+                var resModal = document.getElementById('scan-result-modal');
+                var resClose = document.getElementById('scan-result-close');
+
+                if (cfgClose) cfgClose.addEventListener('click', () => { if (cfgModal) cfgModal.style.display = 'none'; });
+                if (cfgCancel) cfgCancel.addEventListener('click', () => { if (cfgModal) cfgModal.style.display = 'none'; });
+                if (scanStart) scanStart.addEventListener('click', () => {
+                    if (cfgModal) cfgModal.style.display = 'none';
+                    var sameTypeEl = document.getElementById('scan-same-type');
+                    var hopsEl = document.getElementById('scan-hops');
+                    var scoreEl = document.getElementById('scan-min-score');
+                    var topnEl = document.getElementById('scan-topn');
+                    var stopEl = document.getElementById('scan-stopwords');
+                    var config = {
+                        sameTypeOnly: !sameTypeEl || sameTypeEl.value === 'same',
+                        maxHops: hopsEl ? parseInt(hopsEl.value, 10) : 1,
+                        minScore: scoreEl ? parseFloat(scoreEl.value) : 0,
+                        topN: topnEl ? parseInt(topnEl.value, 10) : 50,
+                        stopWords: (stopEl && stopEl.value.trim())
+                            ? stopEl.value.split(/[,，、\s]+/).filter(w => w)
+                            : []
+                    };
+                    // 先让弹窗关闭再执行同步扫描，避免计算阻塞渲染
+                    setTimeout(() => this.runAutoScan(config), 30);
+                });
+                if (resClose) resClose.addEventListener('click', () => { if (resModal) resModal.style.display = 'none'; });
+
+                var adoptSel = document.getElementById('scan-adopt-selected');
+                if (adoptSel) adoptSel.addEventListener('click', () => this.adoptScanCandidates(this._getCheckedScanIds()));
+                var adoptAll = document.getElementById('scan-adopt-all');
+                if (adoptAll) adoptAll.addEventListener('click', () => this.adoptScanCandidates(null));
+                var clearAll = document.getElementById('scan-clear-all');
+                if (clearAll) clearAll.addEventListener('click', () => this.discardScanCandidates(null));
+
+                var barView = document.getElementById('scan-candidate-view');
+                if (barView) barView.addEventListener('click', () => this.openScanResultModal());
+                var barAdopt = document.getElementById('scan-candidate-adopt');
+                if (barAdopt) barAdopt.addEventListener('click', () => this.adoptScanCandidates(null));
+                var barClear = document.getElementById('scan-candidate-clear');
+                if (barClear) barClear.addEventListener('click', () => this.discardScanCandidates(null));
+            }
+
+            openScanConfig() {
+                if (!this.currentCenterNodeId) {
+                    alert('请先点击左侧节点查看其关系图谱，再进行自动扫描');
+                    return;
+                }
+                var cfgModal = document.getElementById('scan-config-modal');
+                if (cfgModal) cfgModal.style.display = 'block';
+            }
+
+            runAutoScan(config) {
+                var centerId = this.currentCenterNodeId;
+                if (!centerId || typeof KBScanCore === 'undefined') return;
+                var centerNode = this.nodes.find(n => n.id === centerId);
+                if (!centerNode) return;
+
+                var result = KBScanCore.scanRelations(this.nodes, this.edges, centerId, config);
+                var candidates = result.candidates || [];
+                var infoEl = document.getElementById('scan-result-info');
+                if (infoEl) infoEl.textContent = result.scopeFallback
+                    ? '注：当前节点在设定跳数内无其他节点，已按全部节点扫描'
+                    : '';
+
+                if (candidates.length === 0) {
+                    this._updateScanCandidateBar();
+                    alert('未发现「' + (centerNode.title || '当前节点') + '」的新候选关系（已有关系已自动跳过）' +
+                        (result.scopeFallback ? '\n（已按全部节点扫描）' : ''));
+                    return;
+                }
+
+                // 候选边加入内存（不落盘），并把候选对端显示到画布
+                var now = Date.now();
+                this._scanAddedVisibleIds = [];
+                var newlyVisible = [];
+                for (var i = 0; i < candidates.length; i++) {
+                    var c = candidates[i];
+                    this.edges.push({
+                        id: 'edge_scan_' + now + '_' + i,
+                        source: c.source,
+                        target: c.target,
+                        label: c.label,
+                        _candidate: true,
+                        _scanMeta: {
+                            scannedAt: now,
+                            score: c.score,
+                            centerNodeId: centerId,
+                            commonTags: c.commonTags,
+                            commonWords: c.commonWords
+                        }
+                    });
+                    if (!this.visibleNodeIds.has(c.target)) {
+                        this.visibleNodeIds.add(c.target);
+                        this._scanAddedVisibleIds.push(c.target);
+                        newlyVisible.push(c.target);
+                    }
+                }
+
+                // 为本次新显示的候选节点安排环绕当前节点的位置（仅候选期；采纳后可重新点击节点布局）
+                for (var k = 0; k < newlyVisible.length; k++) {
+                    var nv = this.nodes.find(n => n.id === newlyVisible[k]);
+                    if (nv) {
+                        var angle = (k / Math.max(1, newlyVisible.length)) * Math.PI * 2;
+                        var radius = 650 + Math.floor(k / 8) * 160;
+                        nv.x = centerNode.x + Math.cos(angle) * radius;
+                        nv.y = centerNode.y + Math.sin(angle) * radius;
+                    }
+                }
+
+                this.renderGraph();
+                this.renderNodeRelations(centerId);
+                this._updateScanCandidateBar();
+                this.openScanResultModal();
+            }
+
+            _getCheckedScanIds() {
+                var ids = [];
+                var list = document.getElementById('scan-result-list');
+                if (!list) return ids;
+                list.querySelectorAll('.scan-row-check:checked').forEach(function (check) {
+                    var id = check.getAttribute('data-edge-id');
+                    if (id) ids.push(id);
+                });
+                return ids;
+            }
+
+            openScanResultModal() {
+                var resModal = document.getElementById('scan-result-modal');
+                if (!resModal) return;
+                this._renderScanResultList();
+                resModal.style.display = 'block';
+            }
+
+            _refreshScanResultModal() {
+                var resModal = document.getElementById('scan-result-modal');
+                if (!resModal || resModal.style.display === 'none') return;
+                if (this._countScanCandidates() === 0) {
+                    resModal.style.display = 'none';
+                    return;
+                }
+                this._renderScanResultList();
+            }
+
+            _renderScanResultList() {
+                var list = document.getElementById('scan-result-list');
+                if (!list) return;
+                var self = this;
+                list.innerHTML = '';
+                var candEdges = this.edges.filter(e => e._candidate)
+                    .sort((a, b) => ((b._scanMeta && b._scanMeta.score) || 0) - ((a._scanMeta && a._scanMeta.score) || 0));
+                candEdges.forEach(function (edge) {
+                    var sNode = self.nodes.find(n => n.id === edge.source);
+                    var tNode = self.nodes.find(n => n.id === edge.target);
+                    var meta = edge._scanMeta || {};
+                    var metaText = '权重 ' + (meta.score !== undefined ? meta.score : '-');
+                    if (meta.commonTags && meta.commonTags.length > 0) {
+                        metaText += ' · 共同标签: ' + meta.commonTags.slice(0, 3).join('、');
+                    } else if (meta.commonWords && meta.commonWords.length > 0) {
+                        metaText += ' · 共同词: ' + meta.commonWords.slice(0, 5).join('、');
+                    }
+
+                    var row = document.createElement('div');
+                    row.className = 'scan-row';
+
+                    var check = document.createElement('input');
+                    check.type = 'checkbox';
+                    check.className = 'scan-row-check';
+                    check.checked = true;
+                    check.setAttribute('data-edge-id', edge.id);
+
+                    var main = document.createElement('div');
+                    main.className = 'scan-row-main';
+                    var titles = document.createElement('div');
+                    titles.className = 'scan-row-titles';
+                    titles.textContent = (sNode ? sNode.title : '?') + '  ↔  ' + (tNode ? tNode.title : '?');
+                    titles.title = titles.textContent;
+                    var metaEl = document.createElement('div');
+                    metaEl.className = 'scan-row-meta';
+                    metaEl.textContent = metaText;
+                    main.appendChild(titles);
+                    main.appendChild(metaEl);
+
+                    var discardBtn = document.createElement('button');
+                    discardBtn.type = 'button';
+                    discardBtn.className = 'btn btn-sm btn-secondary';
+                    discardBtn.style.cssText = 'color:#ef4444;padding:2px 8px;font-size:11px;flex-shrink:0;';
+                    discardBtn.textContent = '丢弃';
+                    discardBtn.addEventListener('click', function () {
+                        self.discardScanCandidates([edge.id]);
+                        self._refreshScanResultModal();
+                    });
+
+                    row.appendChild(check);
+                    row.appendChild(main);
+                    row.appendChild(discardBtn);
+                    list.appendChild(row);
+                });
+                var countEl = document.getElementById('scan-result-count');
+                if (countEl) countEl.textContent = '共 ' + candEdges.length + ' 条候选';
+            }
+
+            _countScanCandidates() {
+                return this.edges.filter(e => e._candidate).length;
+            }
+
+            _updateScanCandidateBar() {
+                var bar = document.getElementById('scan-candidate-bar');
+                if (!bar) return;
+                var count = this._countScanCandidates();
+                if (count > 0) {
+                    bar.style.display = 'flex';
+                    var countEl = document.getElementById('scan-candidate-count');
+                    if (countEl) countEl.textContent = count;
+                } else {
+                    bar.style.display = 'none';
+                }
+            }
+
+            adoptScanCandidates(edgeIds) {
+                if (edgeIds && edgeIds.length === 0) {
+                    alert('请先勾选要采纳的候选');
+                    return;
+                }
+                var idSet = edgeIds ? new Set(edgeIds) : null;
+                var count = 0;
+                this.edges.forEach(function (e) {
+                    if (e._candidate && (!idSet || idSet.has(e.id))) {
+                        delete e._candidate;
+                        if (e._scanMeta) e._scanMeta.adoptedAt = Date.now();
+                        count++;
+                    }
+                });
+                if (count > 0) {
+                    // 采纳后随关系图谱正常保存（relationsGraph + IndexedDB），可在面板中编辑
+                    this.saveGraph();
+                    this._scanAddedVisibleIds = [];
+                    this.renderGraph();
+                    if (this.currentCenterNodeId) this.renderNodeRelations(this.currentCenterNodeId);
+                    this._updateScanCandidateBar();
+                    this._refreshScanResultModal();
+                }
+            }
+
+            discardScanCandidates(edgeIds) {
+                var self = this;
+                var idSet = edgeIds ? new Set(edgeIds) : null;
+                var before = this.edges.length;
+                this.edges = this.edges.filter(function (e) {
+                    return !(e._candidate && (!idSet || idSet.has(e.id)));
+                });
+                var removed = before - this.edges.length;
+                if (removed > 0) {
+                    // 移除仅因扫描而显示、且现已无任何边的节点（候选不落盘，无需保存）
+                    var stillHasEdge = {};
+                    this.edges.forEach(function (e) {
+                        stillHasEdge[e.source] = true;
+                        stillHasEdge[e.target] = true;
+                    });
+                    this._scanAddedVisibleIds = (this._scanAddedVisibleIds || []).filter(function (id) {
+                        if (stillHasEdge[id]) return true;
+                        self.visibleNodeIds.delete(id);
+                        return false;
+                    });
+                    this.renderGraph();
+                    if (this.currentCenterNodeId) this.renderNodeRelations(this.currentCenterNodeId);
+                    this._updateScanCandidateBar();
+                    this._refreshScanResultModal();
+                }
+            }
+
             /**
              * 渲染当前节点的关系面板
              */
@@ -1712,6 +2239,7 @@
                         });
                     });
                 }
+                this._updateScanCandidateBar();
             }
 
             /**
@@ -1910,9 +2438,7 @@
                 this.renderGraph();
             }
 
-            // 自动扫描关联功能已删除
-
-            // 自动扫描关联算法代码已删除
+            // 自动扫描已重构：手动触发 + 候选预览确认，入口在 growth-graph.html（开发者模式「自动扫描关联」）
             addRelation() {
                 const sourceId = this.sourceNodeSelect.value;
                 const targetId = this.targetNodeSelect.value;
@@ -1996,24 +2522,32 @@
                     var targetX = targetNode.x + targetEl.offsetWidth / 2;
                     var targetY = targetNode.y + targetEl.offsetHeight / 2;
                     
-                    // 创建边
+                    // 创建边（候选扫描边：琥珀色虚线；线粗随权重 2~5px）
                     const edgeEl = document.createElement('div');
-                    edgeEl.className = 'edge';
-                    
+                    edgeEl.className = 'edge' + (edge._candidate ? ' edge-candidate' : '');
+
                     const length = Math.sqrt(Math.pow(targetX - sourceX, 2) + Math.pow(targetY - sourceY, 2));
                     const angle = Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-                    
+
                     edgeEl.style.width = `${length}px`;
                     edgeEl.style.left = `${sourceX}px`;
                     edgeEl.style.top = `${sourceY}px`;
                     edgeEl.style.transform = `rotate(${angle}deg)`;
+                    if (edge._scanMeta && typeof edge._scanMeta.score === 'number') {
+                        edgeEl.style.height = Math.min(5, 2 + Math.floor(edge._scanMeta.score / 3)) + 'px';
+                    }
                     
                     this.graphContent.appendChild(edgeEl);
                     
-                    // 创建边标签
+                    // 创建边标签（点击可编辑/删除该关系）
                     const labelEl = document.createElement('div');
                     labelEl.className = 'edge-label';
                     labelEl.textContent = edge.label;
+                    labelEl.title = '点击编辑/删除此关系';
+                    labelEl.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        this.openEdgeEdit(edge.id);
+                    });
                     
                     var labelX = sourceX + (targetX - sourceX) / 2;
                     var labelY = sourceY + (targetY - sourceY) / 2;
@@ -2039,44 +2573,12 @@
                         y: n.y,
                         isCustom: n.isCustom || false
                     })),
-                    edges: this.edges
+                    edges: this.edges.filter(e => !e._candidate)
                 };
                 try {
                     localStorage.setItem('relationsGraph', JSON.stringify(graphData));
                 } catch (e) {
                     console.warn('[saveGraph] 保存图谱到 localStorage 失败（可能超出配额）:', e);
-                }
-
-                // 保存当前已知节点ID集合，用于下次增量扫描
-                var knownNodeIds = this.nodes.map(function(n) { return n.id; });
-                try {
-                    localStorage.setItem('kb_graphKnownNodeIds', JSON.stringify(knownNodeIds));
-                } catch (e) {
-                    console.warn('[saveGraph] 保存已知节点ID失败（可能超出配额）:', e);
-                }
-
-                // 同时更新已扫描记录：将所有现有节点配对标记为已扫描
-                // 这样下次扫描时，已扫描过的配对不会被重复处理
-                var scannedStr = null;
-                try { scannedStr = localStorage.getItem('kb_scannedPairs'); } catch (e) {}
-                var scannedPairs = scannedStr ? JSON.parse(scannedStr) : {};
-                var scannedSet = new Set(Object.keys(scannedPairs));
-                // 将当前所有节点对加入已扫描集合（仅同类型节点对）
-                for (var i = 0; i < this.nodes.length; i++) {
-                    for (var j = i + 1; j < this.nodes.length; j++) {
-                        var nA = this.nodes[i];
-                        var nB = this.nodes[j];
-                        if (!nA || !nB) continue;
-                        if (nA.type && nB.type && nA.type !== nB.type) continue;
-                        scannedSet.add(nA.id + '|' + nB.id);
-                    }
-                }
-                var saveObj = {};
-                scannedSet.forEach(function(id) { saveObj[id] = 1; });
-                try {
-                    localStorage.setItem('kb_scannedPairs', JSON.stringify(saveObj));
-                } catch (e) {
-                    console.warn('[saveGraph] 保存已扫描配对失败（可能超出配额）:', e);
                 }
 
                 // ===== 关键：将手动添加的关系持久化到 IndexedDB =====
@@ -2090,7 +2592,7 @@
             async _saveEdgesToIndexedDB() {
                 try {
                     if (typeof videoDB !== 'undefined' && videoDB && videoDB.saveRelationsEdges) {
-                        await videoDB.saveRelationsEdges(this.edges);
+                        await videoDB.saveRelationsEdges(this.edges.filter(e => !e._candidate));
                     }
                 } catch (e) {
                     console.warn('保存关系到 IndexedDB 失败:', e);

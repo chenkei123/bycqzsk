@@ -2541,6 +2541,7 @@ class UIManager {
     saveCategories() {
         try {
             localStorage.setItem('videoCategories', JSON.stringify(this.categories));
+            return true;
         } catch (e) {
             console.error('保存分类数据失败:', e);
             // 尝试清理旧的 localStorage 备份数据以释放空间
@@ -2548,8 +2549,10 @@ class UIManager {
                 localStorage.removeItem('kb_data_backup');
                 localStorage.setItem('videoCategories', JSON.stringify(this.categories));
                 console.log('清理旧备份后分类数据保存成功');
+                return true;
             } catch (e2) {
                 console.error('清理后仍无法保存分类数据:', e2);
+                return false;
             }
         }
     }
@@ -2600,8 +2603,10 @@ class UIManager {
     getAutoCategoryByTitle(title) {
         if (!title) return null;
 
-        // 标准化标题：统一半角括号为全角括号，避免因括号差异导致匹配失败
-        var normalizedTitle = String(title).replace(/\(/g, '（').replace(/\)/g, '）');
+        // 标准化标题：统一半角括号为全角括号、去除空白，避免因括号/空格差异导致匹配失败
+        var normalizedTitle = String(title)
+            .replace(/\(/g, '（').replace(/\)/g, '）')
+            .replace(/\s+/g, '');
 
         var categoryName = null;
 
@@ -2648,9 +2653,14 @@ class UIManager {
             let categorizedCount = 0;
             let alreadyInCategoryCount = 0;
             let noMatchCount = 0;
+            const perCategoryAdded = {};
+            const noMatchTitles = [];
             const self = this;
 
             allVideos.forEach(function(video) {
+                // 跳过系统数据行（如关系图谱的边数据）
+                if (!video || video._isSystem || video.id === '__kb_relations_edges__') return;
+
                 const categoryId = self.getAutoCategoryByTitle(video.title);
                 if (categoryId) {
                     // 检查是否已在分类中，避免重复添加
@@ -2664,6 +2674,7 @@ class UIManager {
                             // 使用 skipSave 避免每次都写入 localStorage，批量结束后统一保存
                             self.addVideoToCategory(categoryId, video.id, true);
                             categorizedCount++;
+                            perCategoryAdded[category.name] = (perCategoryAdded[category.name] || 0) + 1;
                         } else {
                             alreadyInCategoryCount++;
                         }
@@ -2672,23 +2683,37 @@ class UIManager {
                     }
                 } else {
                     noMatchCount++;
+                    noMatchTitles.push((video.type === 'article' ? '【文章】' : '【视频】') + (video.title || '无标题'));
                 }
             });
 
-            // 批量保存一次，避免频繁写入 localStorage 导致配额溢出
+            // 批量保存一次；保存失败时如实报错，避免"弹窗说已加入、实际未持久化"
             if (categorizedCount > 0) {
-                this.saveCategories();
+                const savedOk = this.saveCategories();
+                if (!savedOk) {
+                    this.showError('分类数据保存失败（浏览器存储空间可能已满），本次新增的分类未生效，请清理空间后重试');
+                    return;
+                }
             }
 
-            console.log('[自动扫描] 总计 ' + allVideos.length + ' 条视频，新增分类 ' + categorizedCount + ' 条，已在分类中 ' + alreadyInCategoryCount + ' 条，无匹配 ' + noMatchCount + ' 条');
+            const breakdown = Object.keys(perCategoryAdded).map(function(name) {
+                return name + ' +' + perCategoryAdded[name];
+            }).join('、');
+            console.log('[自动扫描] 总计 ' + allVideos.length + ' 条内容，新增分类 ' + categorizedCount + ' 条' +
+                (breakdown ? '（' + breakdown + '）' : '') +
+                '，已在分类中 ' + alreadyInCategoryCount + ' 条，无匹配 ' + noMatchCount + ' 条');
+            if (noMatchTitles.length > 0) {
+                // 输出未匹配的标题清单，便于排查"看着符合规则却没进分类"的情况
+                console.log('[自动扫描] 未匹配任何分类规则的标题（最多显示50条）:', noMatchTitles.slice(0, 50));
+            }
 
             if (categorizedCount > 0) {
                 this.renderCategories();
-                this.showSuccess('自动扫描完成，共新增分类 ' + categorizedCount + ' 条内容');
+                this.showSuccess('自动扫描完成，共新增分类 ' + categorizedCount + ' 条内容' + (breakdown ? '（' + breakdown + '）' : ''));
             } else if (alreadyInCategoryCount > 0) {
                 this.showSuccess('自动扫描完成，符合分类的 ' + alreadyInCategoryCount + ' 条内容已在分类中');
             } else {
-                this.showSuccess('自动扫描完成，未找到符合分类条件的视频（共扫描 ' + allVideos.length + ' 条）');
+                this.showSuccess('自动扫描完成，未找到符合分类条件的内容（共扫描 ' + allVideos.length + ' 条）');
             }
         } catch (error) {
             console.error('自动扫描分类失败:', error);

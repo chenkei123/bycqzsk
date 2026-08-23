@@ -414,30 +414,41 @@ class FloatCrawler {
             let imported = 0;
 
             for (const item of selectedItems) {
-                // 跳过已存在的链接
-                var exists = await this.coreService.isUrlExists(item.url);
-                if (exists) {
-                    continue;
+                try {
+                    // 文章：优先解析为专栏永久链接（cv），opus 动态链接会随B站更新失效
+                    if (item.type === 'article' && this.crawler &&
+                        this.crawler.isOpusArticleUrl && this.crawler.isOpusArticleUrl(item.url)) {
+                        const cvUrl = await this.crawler.resolveArticleCvUrl(item.url);
+                        if (cvUrl) item.url = cvUrl;
+                    }
+
+                    // 跳过已存在的链接
+                    var exists = await this.coreService.isUrlExists(item.url);
+                    if (exists) {
+                        continue;
+                    }
+
+                    const saved = await this.coreService.addVideo({
+                        type: item.type,
+                        title: item.title.trim(),
+                        url: item.url,
+                        cover: item.cover || '',
+                        desc: item.desc || item.title.trim(),
+                        tags: []
+                    });
+
+                    // 自动根据标题分类
+                    const autoCategoryId = this.getAutoCategoryByTitle(item.title);
+                    const finalCategoryId = item.categoryId || autoCategoryId;
+
+                    if (finalCategoryId) {
+                        this.uiManager.addVideoToCategory(finalCategoryId, saved.id);
+                    }
+
+                    imported++;
+                } catch (itemError) {
+                    console.warn('导入单条内容失败，已跳过:', item.title, itemError.message);
                 }
-
-                const saved = await this.coreService.addVideo({
-                    type: item.type,
-                    title: item.title.trim(),
-                    url: item.url,
-                    cover: item.cover || '',
-                    desc: item.desc || item.title.trim(),
-                    tags: []
-                });
-
-                // 自动根据标题分类
-                const autoCategoryId = this.getAutoCategoryByTitle(item.title);
-                const finalCategoryId = item.categoryId || autoCategoryId;
-                
-                if (finalCategoryId) {
-                    this.uiManager.addVideoToCategory(finalCategoryId, saved.id);
-                }
-
-                imported++;
             }
 
             this.uiManager.renderCategories();
@@ -456,8 +467,10 @@ class FloatCrawler {
     getAutoCategoryByTitle(title) {
         if (!title) return null;
 
-        // 标准化标题：统一半角括号为全角括号，避免因括号差异导致匹配失败
-        var normalizedTitle = String(title).replace(/\(/g, '（').replace(/\)/g, '）');
+        // 标准化标题：统一半角括号为全角括号、去除空白，避免因括号/空格差异导致匹配失败
+        var normalizedTitle = String(title)
+            .replace(/\(/g, '（').replace(/\)/g, '）')
+            .replace(/\s+/g, '');
 
         var categoryName = null;
 
