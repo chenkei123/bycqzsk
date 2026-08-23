@@ -50,12 +50,21 @@ class UIManager {
             this.syncToggleState(savedType);
         }
 
-        // 恢复关键词模式状态
-        var savedKwMode = localStorage.getItem('kbKeywordMode');
+        // 恢复关键词模式状态（游客强制用户模式）
+        var savedKwMode = null;
+        try {
+            savedKwMode = localStorage.getItem('kbKeywordMode');
+        } catch (e) {
+            savedKwMode = null;
+        }
         if (savedKwMode === 'admin' || savedKwMode === 'user') {
             this.keywordMode = savedKwMode;
         } else {
             this.keywordMode = this.isDeveloper ? 'admin' : 'user';
+        }
+        // 非开发者强制锁定为用户模式
+        if (!this.isDeveloper) {
+            this.keywordMode = 'user';
         }
         this.syncKeywordModeUI();
 
@@ -124,6 +133,24 @@ class UIManager {
                 this.elements.batchManageBtn.style.display = 'inline-block';
             } else {
                 this.elements.batchManageBtn.style.display = 'none';
+            }
+        }
+
+        // 批量导入按钮
+        if (this.elements.batchImportBtn) {
+            if (isDeveloper) {
+                this.elements.batchImportBtn.style.display = 'inline-block';
+            } else {
+                this.elements.batchImportBtn.style.display = 'none';
+            }
+        }
+
+        // 自动扫描分类按钮
+        if (this.elements.autoScanCategoryBtn) {
+            if (isDeveloper) {
+                this.elements.autoScanCategoryBtn.style.display = 'inline-block';
+            } else {
+                this.elements.autoScanCategoryBtn.style.display = 'none';
             }
         }
 
@@ -1191,7 +1218,7 @@ class UIManager {
         }
         // 添加关键词输入框
         var canAddAdmin = this.keywordMode === 'admin' && this.isDeveloper;
-        var canAddUser = this.keywordMode === 'user' || !this.isDeveloper;
+        var canAddUser = this.keywordMode === 'user';
         if (canAddAdmin || canAddUser) {
             tagsHtml += '<input type="text" class="card-add-tag-input" placeholder="+关键词" data-video-id="' + content.id + '" data-field="' + (canAddAdmin ? 'tags' : 'userTags') + '">';
         }
