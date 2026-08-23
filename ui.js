@@ -38,8 +38,13 @@ class UIManager {
         this.loadApiSettings();
         this.initEventListeners();
 
-        // 恢复类型过滤器状态
-        var savedType = localStorage.getItem('kb_typeFilter');
+        // 恢复类型过滤器状态（忽略 localStorage 读取错误）
+        var savedType = null;
+        try {
+            savedType = localStorage.getItem('kb_typeFilter');
+        } catch (e) {
+            savedType = null;
+        }
         if (savedType === 'video' || savedType === 'article') {
             this.currentTypeFilter = savedType;
             this.syncToggleState(savedType);
@@ -854,7 +859,11 @@ class UIManager {
      */
     async filterByType(type) {
         this.currentTypeFilter = type;
-        localStorage.setItem('kb_typeFilter', type);
+        try {
+            localStorage.setItem('kb_typeFilter', type);
+        } catch (e) {
+            // localStorage 配额不足时静默忽略，不影响功能
+        }
         await this.renderCurrentView();
     }
 

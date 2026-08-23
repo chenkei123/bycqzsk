@@ -22,7 +22,6 @@ class BilibiliCrawler {
         this.loadApiUrls();
         this.loadCrawledItems();
         await this.syncCrawledItemsFromDatabase();
-        this.migrateArticleUrlsToCv(); // 后台一次性迁移，不阻塞初始化
         this.startCrawlTimer();
     }
 
