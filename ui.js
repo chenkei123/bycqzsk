@@ -50,7 +50,7 @@ class UIManager {
             this.syncToggleState(savedType);
         }
 
-        // 恢复关键词模式状态（游客强制用户模式）
+        // 恢复关键词模式状态（默认：开发者admin，游客admin可查看但不可改）
         var savedKwMode = null;
         try {
             savedKwMode = localStorage.getItem('kbKeywordMode');
@@ -60,11 +60,7 @@ class UIManager {
         if (savedKwMode === 'admin' || savedKwMode === 'user') {
             this.keywordMode = savedKwMode;
         } else {
-            this.keywordMode = this.isDeveloper ? 'admin' : 'user';
-        }
-        // 非开发者强制锁定为用户模式
-        if (!this.isDeveloper) {
-            this.keywordMode = 'user';
+            this.keywordMode = 'admin';
         }
         this.syncKeywordModeUI();
 
@@ -1830,13 +1826,12 @@ class UIManager {
 
     toggleKeywordMode() {
         var newMode = this.keywordMode === 'admin' ? 'user' : 'admin';
-        // 非开发者切到管理员侧 → 提示无权限
-        if (newMode === 'admin' && !this.isDeveloper) {
-            this.showError('您没有管理员权限，请切换到用户模式');
-            return;
-        }
         this.keywordMode = newMode;
-        localStorage.setItem('kbKeywordMode', newMode);
+        try {
+            localStorage.setItem('kbKeywordMode', newMode);
+        } catch (e) {
+            // 配额不足时静默忽略
+        }
         this.syncKeywordModeUI();
         // 重新渲染标签云和卡片视图
         if (coreService.currentMode === MODE.KNOWLEDGE) {
@@ -2017,6 +2012,11 @@ class UIManager {
     }
 
     async addTagToVideo(videoId, tag, field) {
+        // 非开发者禁止修改管理员关键词
+        if (field === 'tags' && !this.isDeveloper) {
+            this.showError('您没有权限修改管理员关键词');
+            return;
+        }
         try {
             var allVideos = await videoDB.getAllVideos();
             var video = allVideos.find(function(v) { return v.id === videoId; });
@@ -2042,6 +2042,11 @@ class UIManager {
     }
 
     async removeTagFromVideo(videoId, tag, field) {
+        // 非开发者禁止修改管理员关键词
+        if (field === 'tags' && !this.isDeveloper) {
+            this.showError('您没有权限修改管理员关键词');
+            return;
+        }
         try {
             var allVideos = await videoDB.getAllVideos();
             var video = allVideos.find(function(v) { return v.id === videoId; });
