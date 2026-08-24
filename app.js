@@ -18,7 +18,7 @@ class LearningPlatformApp {
 
             // 初始化所有服务
             console.log('初始化数据库...');
-            initVideoDB();
+            await initVideoDB();
             
             console.log('初始化核心服务...');
             initCoreService();

@@ -6,23 +6,47 @@ class VideoDatabase {
         this.version = 4;
         this.db = null;
         this.isInitialized = false;
+        this._initPromise = null;
     }
 
     /**
      * 初始化数据库
      */
     async init() {
-        return new Promise((resolve, reject) => {
+        // 幂等：已在初始化中或已完成则直接返回
+        if (this._initPromise) return this._initPromise;
+        if (this.db && this.isInitialized) return this.db;
+
+        this._initPromise = new Promise((resolve, reject) => {
             const request = indexedDB.open(this.dbName, this.version);
 
             request.onerror = () => {
+                this._initPromise = null;
                 console.error('IndexedDB 初始化失败:', request.error);
                 reject(request.error);
+            };
+
+            request.onblocked = () => {
+                this._initPromise = null;
+                const msg = 'IndexedDB 升级被旧版本连接阻塞，请关闭所有打开本站的标签页/窗口后刷新。';
+                console.error(msg);
+                if (typeof alert === 'function') alert(msg);
+                reject(new Error(msg));
             };
 
             request.onsuccess = () => {
                 this.db = request.result;
                 this.isInitialized = true;
+
+                // 当数据库在其他标签页被升级时，主动关闭本连接避免阻塞升级
+                this.db.onversionchange = () => {
+                    console.warn('IndexedDB 版本在其他标签页变更，关闭当前连接');
+                    this.db.close();
+                    this.db = null;
+                    this.isInitialized = false;
+                    this._initPromise = null;
+                };
+
                 console.log('IndexedDB 初始化成功');
                 resolve(this.db);
             };
@@ -79,6 +103,8 @@ class VideoDatabase {
                 }
             };
         });
+
+        return this._initPromise;
     }
 
     /**
@@ -683,19 +709,10 @@ function initVideoDB() {
     if (!videoDB) {
         videoDB = new VideoDatabase();
     }
-    if (videoDB.isInitialized) {
-        return Promise.resolve(videoDB);
-    }
     return videoDB.init().then(function () {
         return videoDB;
     });
 }
-
-// 脚本加载时自动创建实例并初始化数据库连接
-videoDB = new VideoDatabase();
-videoDB.init().catch(function (err) {
-    console.error('videoDB 自动初始化失败:', err);
-});
 
 // 导出
 if (typeof module !== 'undefined' && module.exports) {
