@@ -1,3 +1,48 @@
+/**
+ * 一次性迁移：将 localStorage 中的大块图数据搬运到 IndexedDB
+ * 幂等执行：迁移完成后设置 FLAG，下次启动自动跳过
+ */
+async function migrateLocalStorageToIndexedDB() {
+    const FLAG = 'kb_storage_migrated_v4';
+    if (localStorage.getItem(FLAG)) return; // 幂等
+    try {
+        await initVideoDB();
+        // 1) 所有图数据键
+        var graphKeys = ['relationsGraph', 'gg_master_graph', 'gg_growth_graph_data_v1'];
+        for (var i = 0; i < localStorage.length; i++) {
+            var k = localStorage.key(i);
+            if (k && k.indexOf('gg_node_graph_') === 0) graphKeys.push(k);
+        }
+        for (var j = 0; j < graphKeys.length; j++) {
+            var key = graphKeys[j];
+            var raw = localStorage.getItem(key);
+            if (!raw) continue;
+            try {
+                await videoDB.saveGraphData(key, JSON.parse(raw)); // 写成功才删旧副本
+                localStorage.removeItem(key);
+            } catch (e) {
+                console.warn('[迁移] 图数据迁移失败，保留旧值:', key, e);
+            }
+        }
+        // 2) kb_data_backup：videos 为空则恢复，最后删冗余副本
+        var rawBackup = localStorage.getItem('kb_data_backup');
+        if (rawBackup) {
+            var all = await videoDB.getAllVideos();
+            if (all.length === 0) {
+                try {
+                    var p = JSON.parse(rawBackup);
+                    if (p.items && p.items.length) await videoDB.bulkImport(p.items);
+                } catch (e) { console.warn('[迁移] 备份恢复失败:', e); }
+            }
+            localStorage.removeItem('kb_data_backup');
+        }
+        localStorage.setItem(FLAG, '1');
+        console.log('[迁移] localStorage → IndexedDB 完成');
+    } catch (e) {
+        console.error('[迁移] 失败，下次启动重试:', e);
+    }
+}
+
 class CoreService {
     constructor() {
         this.currentMode = MODE.TIMELINE;
@@ -10,11 +55,9 @@ class CoreService {
         this.eventListeners = new Map();
         this._videoCache = [];
         this._cacheVersion = 0;
-        this._backupTimer = null;
 
         this.initSearch();
         this.initEventHandlers();
-        this.initBackupListener();
     }
 
     addEventListener(event, callback) {
@@ -215,7 +258,6 @@ class CoreService {
 
             const video = await videoDB.addVideo(videoData);
             await this.updateSearchIndex();
-            this.scheduleBackup();
             this.triggerEvent('videoAdded', { video });
             return video;
         } catch (error) {
@@ -228,7 +270,6 @@ class CoreService {
         try {
             const video = await videoDB.updateVideo(videoId, updates);
             await this.updateSearchIndex();
-            this.scheduleBackup();
             this.triggerEvent('videoUpdated', { video });
             return video;
         } catch (error) {
@@ -241,7 +282,6 @@ class CoreService {
         try {
             await videoDB.deleteVideo(videoId);
             await this.updateSearchIndex();
-            this.scheduleBackup();
             this.triggerEvent('videoDeleted', { videoId });
         } catch (error) {
             console.error('删除视频失败:', error);
@@ -270,17 +310,8 @@ class CoreService {
     async initialize() {
         try {
             await videoDB.init();
+            await migrateLocalStorageToIndexedDB();   // 先搬旧数据
             await this.refreshVideoCache();
-
-            // 如果 IndexedDB 为空，尝试从 localStorage 备份恢复
-            if (this._videoCache.length === 0) {
-                const restored = await this.restoreFromLocalStorage();
-                if (restored > 0) {
-                    await this.refreshVideoCache();
-                    console.log(`从 localStorage 备份恢复了 ${restored} 条数据`);
-                }
-            }
-
             await this.updateSearchIndex();
 
             const savedMode = localStorage.getItem('currentMode');
@@ -288,101 +319,17 @@ class CoreService {
                 this.currentMode = savedMode;
             }
 
-            // 初始化后立即备份一次
-            this.backupToLocalStorage();
+            // 防水：HTTPS 下申请持久化，被拒不影响功能
+            try {
+                if (navigator.storage && navigator.storage.persist) {
+                    await navigator.storage.persist();
+                }
+            } catch (e) {}
 
             console.log('CoreService 初始化完成');
         } catch (error) {
             console.error('CoreService 初始化失败:', error);
             throw error;
-        }
-    }
-
-    /**
-     * 防抖备份数据到 localStorage
-     */
-    scheduleBackup() {
-        if (this._backupTimer) {
-            clearTimeout(this._backupTimer);
-        }
-        this._backupTimer = setTimeout(() => {
-            this.backupToLocalStorage();
-            this._backupTimer = null;
-        }, 1000);
-    }
-
-    /**
-     * 监听页面关闭事件，退出前备份一次
-     */
-    initBackupListener() {
-        window.addEventListener('beforeunload', () => {
-            this.backupToLocalStorage();
-        });
-    }
-
-    /**
-     * 将当前所有数据备份到 localStorage
-     * 超出配额时自动省略 base64 封面
-     */
-    backupToLocalStorage() {
-        try {
-            var videos = this._videoCache.length > 0 ? this._videoCache : [];
-            if (videos.length === 0) return;
-
-            var items = videos.map(function(v) {
-                var obj = v.toObject ? v.toObject() : v;
-                // base64 封面可能很大，超限时省略
-                if (obj.cover && obj.cover.indexOf('data:') === 0 && obj.cover.length > 500) {
-                    obj.cover = '';
-                }
-                return obj;
-            });
-
-            var payload = JSON.stringify({
-                version: 1,
-                date: Date.now(),
-                items: items
-            });
-
-            try {
-                localStorage.setItem('kb_data_backup', payload);
-            } catch (quotaErr) {
-                // 配额不足，去除所有封面后重试
-                var itemsNoCover = items.map(function(item) {
-                    return Object.assign({}, item, { cover: '' });
-                });
-                try {
-                    localStorage.setItem('kb_data_backup', JSON.stringify({
-                        version: 1,
-                        date: Date.now(),
-                        items: itemsNoCover
-                    }));
-                } catch (e2) {
-                    console.warn('localStorage 备份失败（配额不足）:', e2.message);
-                }
-            }
-        } catch (e) {
-            console.warn('数据备份失败:', e);
-        }
-    }
-
-    /**
-     * 从 localStorage 备份恢复数据（仅在 IndexedDB 为空时使用）
-     */
-    async restoreFromLocalStorage() {
-        try {
-            var raw = localStorage.getItem('kb_data_backup');
-            if (!raw) return 0;
-
-            var data = JSON.parse(raw);
-            if (!data.items || !data.items.length) return 0;
-
-            // 恢复时用 bulkImport（put，不会覆盖已有数据也不会报错）
-            var count = await videoDB.bulkImport(data.items);
-            return count;
-        } catch (e) {
-            console.warn('数据恢复失败:', e);
-            return 0;
         }
     }
 }
@@ -397,5 +344,5 @@ function initCoreService() {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { CoreService, coreService, initCoreService };
+    module.exports = { CoreService, coreService, initCoreService, migrateLocalStorageToIndexedDB };
 }

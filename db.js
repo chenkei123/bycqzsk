@@ -3,7 +3,7 @@
 class VideoDatabase {
     constructor() {
         this.dbName = 'VideoKnowledgeDB';
-        this.version = 2;
+        this.version = 4;
         this.db = null;
         this.isInitialized = false;
     }
@@ -39,6 +39,7 @@ class VideoDatabase {
 
                     store.createIndex('title', 'title', { unique: false });
                     store.createIndex('tags', 'tags', { multiEntry: true });
+                    store.createIndex('userTags', 'userTags', { multiEntry: true });
                     store.createIndex('addDate', 'addDate', { unique: false });
                     store.createIndex('updateDate', 'updateDate', { unique: false });
 
@@ -51,6 +52,9 @@ class VideoDatabase {
                     }
                     if (!store.indexNames.contains('tags')) {
                         store.createIndex('tags', 'tags', { multiEntry: true });
+                    }
+                    if (!store.indexNames.contains('userTags')) {
+                        store.createIndex('userTags', 'userTags', { multiEntry: true });
                     }
                     if (!store.indexNames.contains('addDate')) {
                         store.createIndex('addDate', 'addDate', { unique: false });
@@ -66,6 +70,12 @@ class VideoDatabase {
                 if (!db.objectStoreNames.contains('likes')) {
                     db.createObjectStore('likes', { keyPath: 'id' });
                     console.log('likes 存储创建完成');
+                }
+
+                // 版本4：图数据从 localStorage 迁出
+                if (!db.objectStoreNames.contains('__kb_graph__')) {
+                    db.createObjectStore('__kb_graph__', { keyPath: 'key' });
+                    console.log('__kb_graph__ 存储创建完成');
                 }
             };
         });
@@ -182,7 +192,10 @@ class VideoDatabase {
             const request = store.getAll();
 
             request.onsuccess = () => {
-                const contents = request.result.map(item => ContentInfo.fromObject(item));
+                // 过滤掉系统记录（如 __kb_relations_edges__），避免显示为空白节点/链接
+                const contents = request.result
+                    .filter(item => !item._isSystem)
+                    .map(item => ContentInfo.fromObject(item));
                 resolve(contents);
             };
 
@@ -241,18 +254,52 @@ class VideoDatabase {
     }
 
     /**
-     * 按标签查询视频
+     * 按标签查询视频（支持 tags / userTags 字段）
      */
-    async queryVideosByTag(tag, offset = 0, limit = 50) {
+    async queryVideosByTag(tag, offset = 0, limit = 50, field = 'tags') {
         const db = await this.getDB();
         return new Promise((resolve, reject) => {
             const transaction = db.transaction(['videos'], 'readonly');
             const store = transaction.objectStore('videos');
-            const index = store.index('tags');
-            
+            // 优先使用对应字段的索引；若不存在则全表遍历
+            const indexName = field === 'userTags' ? 'userTags' : 'tags';
+            const hasIndex = store.indexNames.contains(indexName);
+            const index = hasIndex ? store.index(indexName) : null;
+
             const videos = [];
             let count = 0;
             let hasSkipped = false;
+
+            // 如果没有对应索引，降级为全表遍历
+            if (!index) {
+                const allRequest = store.openCursor();
+                allRequest.onsuccess = (event) => {
+                    const cursor = event.target.result;
+                    if (!cursor) {
+                        resolve(videos);
+                        return;
+                    }
+                    const item = cursor.value;
+                    const arr = Array.isArray(item[field]) ? item[field] : [];
+                    if (arr.includes(tag)) {
+                        if (!hasSkipped && offset > 0) {
+                            hasSkipped = true;
+                            cursor.continue();
+                            return;
+                        }
+                        if (count < limit) {
+                            videos.push(VideoInfo.fromObject(item));
+                            count++;
+                        } else {
+                            resolve(videos);
+                            return;
+                        }
+                    }
+                    cursor.continue();
+                };
+                allRequest.onerror = () => reject(allRequest.error);
+                return;
+            }
 
             const request = index.openCursor(IDBKeyRange.only(tag));
 
@@ -580,6 +627,48 @@ class VideoDatabase {
                 console.error('从 IndexedDB 加载关系数据失败:', request.error);
                 reject(request.error);
             };
+        });
+    }
+
+    // ===== 版本4：图数据读写（从 localStorage 迁移至此） =====
+
+    async saveGraphData(key, data) {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const t = db.transaction(['__kb_graph__'], 'readwrite');
+            const req = t.objectStore('__kb_graph__').put({ key: key, data: data, savedAt: Date.now() });
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async loadGraphData(key) {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const t = db.transaction(['__kb_graph__'], 'readonly');
+            const req = t.objectStore('__kb_graph__').get(key);
+            req.onsuccess = () => resolve(req.result ? req.result.data : null);
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async removeGraphData(key) {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const t = db.transaction(['__kb_graph__'], 'readwrite');
+            const req = t.objectStore('__kb_graph__').delete(key);
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
+        });
+    }
+
+    async clearAllGraphData() {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const t = db.transaction(['__kb_graph__'], 'readwrite');
+            const req = t.objectStore('__kb_graph__').clear();
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
         });
     }
 }

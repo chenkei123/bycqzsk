@@ -1898,7 +1898,7 @@
         // 重置
         document.getElementById('gg-reset-data').addEventListener('click', function () {
             if (confirm('确定要重置所有数据吗？此操作不可撤销。')) {
-                localStorage.removeItem(STORAGE_KEY);
+                videoDB.removeGraphData(STORAGE_KEY).catch(function(){});
                 location.reload();
             }
         });
@@ -2200,23 +2200,21 @@
      */
     TopBar.prototype._importFromRelationsGraph = function () {
         var self = this;
-        // 先加载已保存的关系图谱关系（localStorage.relationsGraph）
+        // 先加载已保存的关系图谱关系（IndexedDB.relationsGraph）
         var savedEdges = [];
         var savedNodePos = {};
-        try {
-            var raw = localStorage.getItem('relationsGraph');
+
+        initVideoDB().then(function () {
+            return videoDB.loadGraphData('relationsGraph');
+        }).then(function (raw) {
             if (raw) {
-                var savedGraph = JSON.parse(raw);
-                if (savedGraph.edges) savedEdges = savedGraph.edges;
-                if (savedGraph.nodes) {
-                    for (var si = 0; si < savedGraph.nodes.length; si++) {
-                        savedNodePos[savedGraph.nodes[si].id] = savedGraph.nodes[si];
+                if (raw.edges) savedEdges = raw.edges;
+                if (raw.nodes) {
+                    for (var si = 0; si < raw.nodes.length; si++) {
+                        savedNodePos[raw.nodes[si].id] = raw.nodes[si];
                     }
                 }
             }
-        } catch (e) { /* ignore */ }
-
-        initVideoDB().then(function () {
             return videoDB.getAllVideos();
         }).then(function (videos) {
             if (!videos || videos.length === 0) {
@@ -2418,14 +2416,14 @@
     TopBar.prototype._importMasterGraph = function () {
         var self = this;
         initVideoDB().then(function () {
-            return videoDB.getAllVideos();
-        }).then(function (videos) {
+            return Promise.all([
+                videoDB.getAllVideos(),
+                videoDB.loadGraphData(MASTER_GRAPH_KEY)
+            ]);
+        }).then(function (results) {
+            var videos = results[0];
             // 先尝试加载已保存的总图谱（含位置和关系）
-            var savedMaster = null;
-            try {
-                var raw = localStorage.getItem(MASTER_GRAPH_KEY);
-                if (raw) savedMaster = JSON.parse(raw);
-            } catch (e) { /* ignore */ }
+            var savedMaster = results[1] || null;
 
             var existingNodes = (savedMaster && savedMaster.nodes) ? savedMaster.nodes : [];
             var existingEdges = (savedMaster && savedMaster.edges) ? savedMaster.edges : [];
@@ -2525,6 +2523,7 @@
      * 保存为总图谱
      */
     TopBar.prototype._saveAsMasterGraph = function () {
+        var self = this;
         // 过滤掉扫描相关边：候选边（未采纳）不落盘；已采纳扫描边（_scanMeta）不进总图谱
         var cleanEdges = this.store.state.edges.filter(function(e) { return !e._isAuto && !e._candidate && !e._scanMeta; });
         var data = {
@@ -2536,21 +2535,21 @@
             savedAt: Date.now(),
             centerNodeIds: []
         };
-        try {
-            localStorage.setItem(MASTER_GRAPH_KEY, JSON.stringify(data));
-            this._dataSource = 'master';
-            this._updateDataSourceUI();
-            if (this._app) this._app._showHint('已保存为总图谱（含 ' + data.nodes.length + ' 节点、' + data.edges.length + ' 关系）', 2500);
-        } catch (e) {
+        videoDB.saveGraphData(MASTER_GRAPH_KEY, data).then(function () {
+            self._dataSource = 'master';
+            self._updateDataSourceUI();
+            if (self._app) self._app._showHint('已保存为总图谱（含 ' + data.nodes.length + ' 节点、' + data.edges.length + ' 关系）', 2500);
+        }).catch(function (e) {
             console.error('保存总图谱失败:', e);
             alert('保存失败: ' + e.message);
-        }
+        });
     };
 
     /**
      * 保存为节点图谱（以某节点为中心）
      */
     TopBar.prototype._saveAsNodeGraph = function () {
+        var self = this;
         if (!this._nodeCenterId) {
             alert('当前不是节点中心模式，无法保存为节点图谱');
             return;
@@ -2566,20 +2565,18 @@
             edges: edgesCopy,
             savedAt: Date.now()
         };
-        try {
-            var key = nodeGraphKey(this._nodeCenterId);
-            var jsonStr = JSON.stringify(data);
-            localStorage.setItem(key, jsonStr);
+        var key = nodeGraphKey(this._nodeCenterId);
+        videoDB.saveGraphData(key, data).then(function () {
             console.log('[生长线] 节点图谱已保存，key=' + key + '，节点数=' + data.nodes.length + '，边数=' + data.edges.length);
-            if (this._app && this._app._showHint) {
-                this._app._showHint('已保存为节点图谱（含 ' + data.nodes.length + ' 节点、' + data.edges.length + ' 关系）', 2500);
+            if (self._app && self._app._showHint) {
+                self._app._showHint('已保存为节点图谱（含 ' + data.nodes.length + ' 节点、' + data.edges.length + ' 关系）', 2500);
             } else {
                 console.warn('[生长线] _app 或 _showHint 未设置，无法显示提示');
             }
-        } catch (e) {
+        }).catch(function (e) {
             console.error('保存节点图谱失败:', e);
             alert('保存失败: ' + e.message);
-        }
+        });
     };
 
     /**
@@ -2704,46 +2701,50 @@
      * 加载总图谱数据（从 gg_master_graph）
      */
     App.prototype._loadMasterGraphData = function () {
-        var raw = localStorage.getItem(MASTER_GRAPH_KEY);
+        var self = this;
+        videoDB.loadGraphData(MASTER_GRAPH_KEY).then(function (raw) {
         if (!raw) {
             // 没有保存的总图谱，回退到本地草稿
-            this._showHint('暂无保存的总图谱，已加载本地草稿', 2500);
-            this._loadOrInitData();
-            this._dataSource = 'local';
-            this.topBar._dataSource = 'local';
-            this.topBar._updateDataSourceUI();
+            self._showHint('暂无保存的总图谱，已加载本地草稿', 2500);
+            self._loadOrInitData();
+            self._dataSource = 'local';
+            self.topBar._dataSource = 'local';
+            self.topBar._updateDataSourceUI();
             return;
         }
         try {
-            var data = JSON.parse(raw);
-            this.store.state.nodes = data.nodes || [];
-            this.store.state.edges = data.edges || [];
-            this._rebuildReferences();
-            if (this.store.state.nodes.length > 0) {
-                this.camera.fitNodes(this.store.state.nodes, 100);
-                this.camera.snapToTarget();
+            var data = raw;
+            self.store.state.nodes = data.nodes || [];
+            self.store.state.edges = data.edges || [];
+            self._rebuildReferences();
+            if (self.store.state.nodes.length > 0) {
+                self.camera.fitNodes(self.store.state.nodes, 100);
+                self.camera.snapToTarget();
             }
         } catch (e) {
             console.error('加载总图谱失败', e);
-            this._loadOrInitData();
+            self._loadOrInitData();
         }
+        }).catch(function (e) {
+            console.error('加载总图谱失败', e);
+            self._loadOrInitData();
+        });
     };
 
     /**
      * 加载节点中心图谱数据（从 gg_node_graph_<nodeId>）
-     * 如果 localStorage 中没有保存的数据，则尝试从 videoDB 实时构建
+     * 如果 IndexedDB 中没有保存的数据，则尝试从 videoDB 实时构建
      */
     App.prototype._loadNodeGraphData = function (nodeId) {
         var self = this;
-        var raw = null;
-        try { raw = localStorage.getItem(nodeGraphKey(nodeId)); } catch (e) {}
+        videoDB.loadGraphData(nodeGraphKey(nodeId)).then(function (raw) {
         if (!raw) {
             // 没有保存的节点图谱，尝试从 videoDB 实时构建该中心节点及其关联
-            this._buildNodeGraphFromDB(nodeId);
+            self._buildNodeGraphFromDB(nodeId);
             return;
         }
         try {
-            var data = JSON.parse(raw);
+            var data = raw;
             var loadedNodes = data.nodes || [];
             var loadedEdges = data.edges || [];
 
@@ -2809,30 +2810,34 @@
                 });
             }
 
-            this.store.state.nodes = loadedNodes;
-            this.store.state.edges = filteredEdges;
-            this._rebuildReferences();
+            self.store.state.nodes = loadedNodes;
+            self.store.state.edges = filteredEdges;
+            self._rebuildReferences();
             // 将导入的节点也存入节点仓库（右侧侧边栏）
-            if (this.nodeStore && loadedNodes.length > 0) {
-                this.nodeStore.setNodes(loadedNodes.slice(), false);
+            if (self.nodeStore && loadedNodes.length > 0) {
+                self.nodeStore.setNodes(loadedNodes.slice(), false);
             }
             // 聚焦到中心节点
-            var center = this.store.findNode(nodeId);
+            var center = self.store.findNode(nodeId);
             if (center) {
-                this.camera.focusNode(center, 1);
-                this.camera.snapToTarget();
-            } else if (this.store.state.nodes.length > 0) {
-                this.camera.fitNodes(this.store.state.nodes, 100);
-                this.camera.snapToTarget();
+                self.camera.focusNode(center, 1);
+                self.camera.snapToTarget();
+            } else if (self.store.state.nodes.length > 0) {
+                self.camera.fitNodes(self.store.state.nodes, 100);
+                self.camera.snapToTarget();
             }
         } catch (e) {
             console.error('加载节点图谱失败', e);
-            this._loadOrInitData();
+            self._loadOrInitData();
         }
+        }).catch(function (e) {
+            console.error('加载节点图谱失败', e);
+            self._loadOrInitData();
+        });
     };
 
     /**
-     * 当 localStorage 中没有保存的节点图谱时，从 videoDB 实时构建
+     * 当 IndexedDB 中没有保存的节点图谱时，从 videoDB 实时构建
      * 优先加载 IndexedDB 中保存的手动关系，然后在此基础上自动扫描补充新关系
      */
     App.prototype._buildNodeGraphFromDB = function (nodeId) {
@@ -3040,18 +3045,19 @@
     };
 
     App.prototype._loadOrInitData = function () {
-        var saved = localStorage.getItem(STORAGE_KEY);
+        var self = this;
+        videoDB.loadGraphData(STORAGE_KEY).then(function (saved) {
         if (saved) {
             try {
-                var data = JSON.parse(saved);
-                this.store.state.nodes = data.nodes || [];
-                this.store.state.edges = data.edges || [];
+                var data = saved;
+                self.store.state.nodes = data.nodes || [];
+                self.store.state.edges = data.edges || [];
                 // 重建 parent/child 引用
-                this._rebuildReferences();
+                self._rebuildReferences();
                 // 如果有节点，聚焦到第一个
-                if (this.store.state.nodes.length > 0) {
-                    this.camera.focusNode(this.store.state.nodes[0], 1);
-                    this.camera.snapToTarget();
+                if (self.store.state.nodes.length > 0) {
+                    self.camera.focusNode(self.store.state.nodes[0], 1);
+                    self.camera.snapToTarget();
                 }
                 return;
             } catch (e) {
@@ -3061,9 +3067,12 @@
         // 创建默认「原点」节点
         var origin = createNode('原点', -DEFAULT_NODE_WIDTH / 2, -DEFAULT_NODE_HEIGHT / 2);
         origin.color = NODE_COLOR_PRESETS[0];
-        this.store.addNode(origin);
-        this.camera.focusNode(origin, 1);
-        this.camera.snapToTarget();
+        self.store.addNode(origin);
+        self.camera.focusNode(origin, 1);
+        self.camera.snapToTarget();
+        }).catch(function (e) {
+            console.error('加载数据失败', e);
+        });
     };
 
     App.prototype._rebuildReferences = function () {
@@ -3168,11 +3177,9 @@
             // 候选边（未采纳的扫描结果）仅当前会话有效，不写入本地草稿
             edges: this.store.state.edges.filter(function (e) { return !e._candidate; })
         };
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-        } catch (e) {
+        videoDB.saveGraphData(STORAGE_KEY, data).catch(function (e) {
             console.error('保存失败', e);
-        }
+        });
     };
 
     // 监听 store 变化自动保存

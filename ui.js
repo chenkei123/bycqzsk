@@ -150,6 +150,12 @@ class UIManager {
             }
         }
 
+        // 导航栏「生长线」链接仅开发者可见
+        var navGrowth = document.getElementById('nav-growth-graph');
+        if (navGrowth) {
+            navGrowth.style.display = isDeveloper ? '' : 'none';
+        }
+
         if (window.__floatCrawler && typeof window.__floatCrawler.updateVisibility === 'function') {
             window.__floatCrawler.updateVisibility();
         }
@@ -808,7 +814,8 @@ class UIManager {
                 // 按分类过滤
                 videos = await this.filterVideosByCategory(this.currentCategoryFilter);
             } else if (coreService.currentTagFilter) {
-                videos = await videoDB.queryVideosByTag(coreService.currentTagFilter);
+                var tagField = this.keywordMode === 'admin' ? 'tags' : 'userTags';
+                videos = await videoDB.queryVideosByTag(coreService.currentTagFilter, 0, 50, tagField);
             } else if (coreService.currentQuery) {
                 videos = await this.performSearch(coreService.currentQuery);
             } else {
@@ -1213,10 +1220,14 @@ class UIManager {
             ).join('');
         }
         // 添加关键词输入框
+        // 开发者admin模式 → 写入 tags；用户模式或游客 → 写入 userTags
+        // 游客模式下无论开关在哪一侧，均可直接添加用户关键词
         var canAddAdmin = this.keywordMode === 'admin' && this.isDeveloper;
-        var canAddUser = this.keywordMode === 'user';
+        var canAddUser = this.keywordMode === 'user' || !this.isDeveloper;
         if (canAddAdmin || canAddUser) {
-            tagsHtml += '<input type="text" class="card-add-tag-input" placeholder="+关键词" data-video-id="' + content.id + '" data-field="' + (canAddAdmin ? 'tags' : 'userTags') + '">';
+            var addField = canAddAdmin ? 'tags' : 'userTags';
+            var addPlaceholder = this.isDeveloper ? '+关键词' : '+用户关键词';
+            tagsHtml += '<input type="text" class="card-add-tag-input" placeholder="' + addPlaceholder + '" data-video-id="' + content.id + '" data-field="' + addField + '">';
         }
         
         let categoryHtml = '';
@@ -1979,20 +1990,20 @@ class UIManager {
                 if (coreService.currentTagFilter === item.tag) {
                     tagElement.classList.remove('active');
                     coreService.clearTagFilter();
-                    await this.renderCurrentView();
+                    await self.renderCurrentView();
                     return;
                 }
-                this.elements.tagCloud.querySelectorAll('.tag').forEach(t => t.classList.remove('active'));
+                self.elements.tagCloud.querySelectorAll('.tag').forEach(t => t.classList.remove('active'));
                 tagElement.classList.add('active');
-                if (this.currentCategoryFilter) {
-                    this.currentCategoryFilter = null;
-                    this.categories.forEach(c => {
+                if (self.currentCategoryFilter) {
+                    self.currentCategoryFilter = null;
+                    self.categories.forEach(c => {
                         const el = document.querySelector('.category-item[data-category-id="' + c.id + '"]');
                         if (el) el.classList.remove('active');
                     });
                 }
                 coreService.setTagFilter(item.tag);
-                await this.renderCurrentView();
+                await self.renderCurrentView();
             });
 
             self.elements.tagCloud.appendChild(tagElement);
@@ -2585,16 +2596,7 @@ class UIManager {
             return true;
         } catch (e) {
             console.error('保存分类数据失败:', e);
-            // 尝试清理旧的 localStorage 备份数据以释放空间
-            try {
-                localStorage.removeItem('kb_data_backup');
-                localStorage.setItem('videoCategories', JSON.stringify(this.categories));
-                console.log('清理旧备份后分类数据保存成功');
-                return true;
-            } catch (e2) {
-                console.error('清理后仍无法保存分类数据:', e2);
-                return false;
-            }
+            return false;
         }
     }
 

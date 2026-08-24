@@ -12,7 +12,7 @@
     'use strict';
 
     // 人工禁用词：内置固定、始终生效（按完整词比对，标签与描述均适用）
-    var SCAN_BUILTIN_STOP_WORDS = ['硬核战双', '考据', '赏析', '潮声回响', '战双', '战双帕弥什', '鸣潮', '硬核战双（文字版）'];
+    var SCAN_BUILTIN_STOP_WORDS = ['硬核战双', '考据', '赏析', '潮声回响', '战双', '战双帕弥什', '鸣潮', '硬核战双（文字版）', '文字版'];
 
     // 兼容两页字段名：生长线节点用 _desc/_tags/_type，关系图谱节点用 desc/tags/type
     function descOf(node) {

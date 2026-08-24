@@ -18,19 +18,45 @@
         }
     }
 
-    window.KBDev = {
-        enable() {
-            localStorage.setItem('developerMode', 'true');
-            console.log('[知识库] 已切换为开发者模式，正在刷新页面...');
-            location.reload();
-        },
+        window.KBDev = {
+            enable() {
+                try {
+                    localStorage.setItem('developerMode', 'true');
+                } catch (e) {
+                    // 配额满时清理非关键数据后再设置
+                    console.warn('[知识库] localStorage 配额不足，正在清理非关键数据...');
+                    // 优先清理最大的数据项（备份），保留关系图谱等用户数据
+                    var keysToClear = ['kb_searchIndex', 'bilibiliCrawledItems'];
+                    keysToClear.forEach(function(k) {
+                        try { localStorage.removeItem(k); } catch (_) {}
+                    });
+                    // 如果清理后仍不足，再清理关系图谱数据（IndexedDB）
+                    try {
+                        localStorage.setItem('developerMode', 'true');
+                    } catch (e2) {
+                        // 尝试清空 IndexedDB 图缓存释放空间
+                        if (typeof videoDB !== 'undefined' && videoDB.clearAllGraphData) {
+                            videoDB.clearAllGraphData().catch(function(){});
+                        }
+                        try {
+                            localStorage.setItem('developerMode', 'true');
+                        } catch (e3) {
+                            console.error('[知识库] 清理后仍无法设置 developerMode:', e3);
+                            alert('无法切换到开发者模式：浏览器存储空间已满。请手动清除浏览器缓存后重试。');
+                            return;
+                        }
+                    }
+                }
+                console.log('[知识库] 已切换为开发者模式，正在刷新页面...');
+                location.reload();
+            },
 
-        disable() {
-            localStorage.removeItem('developerMode');
-            localStorage.removeItem('floatCrawlerEnabled');
-            console.log('[知识库] 已切换为游客模式，正在刷新页面...');
-            location.reload();
-        },
+            disable() {
+                try { localStorage.removeItem('developerMode'); } catch (e) {}
+                try { localStorage.removeItem('floatCrawlerEnabled'); } catch (e) {}
+                console.log('[知识库] 已切换为游客模式，正在刷新页面...');
+                location.reload();
+            },
 
         enableFloat() {
             if (!isDeveloperMode()) {
@@ -61,6 +87,15 @@
             }
         },
 
+        clearGraph() {
+            if (typeof videoDB !== 'undefined' && videoDB.clearAllGraphData) {
+                videoDB.clearAllGraphData().then(function(){ console.log('[知识库] 图缓存已清空'); })
+                                         .catch(function(e){ console.error('清空图缓存失败', e); });
+            } else {
+                console.warn('[知识库] videoDB 未初始化，无法清空图缓存');
+            }
+        },
+
         status() {
             console.log({
                 mode: isDeveloperMode() ? '开发者' : '游客',
@@ -70,7 +105,8 @@
                     disable: 'KBDev.disable()',
                     enableFloat: 'KBDev.enableFloat()',
                     disableFloat: 'KBDev.disableFloat()',
-                    toggleFloat: 'KBDev.toggleFloat()'
+                    toggleFloat: 'KBDev.toggleFloat()',
+                    clearGraph: 'KBDev.clearGraph()'
                 }
             });
         }
