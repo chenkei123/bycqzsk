@@ -447,11 +447,12 @@
         }
 
         .node-list.collapsed {
-            width: 36px;
+            width: 42px;
             padding: 0;
         }
 
         .node-list.collapsed .node-list-header h3,
+        .node-list.collapsed .node-list-header .node-list-refresh,
         .node-list.collapsed #node-list-container,
         .node-list.collapsed .node-list-search-wrap {
             display: none;
@@ -933,7 +934,8 @@
                     'add-node-btn',
                     'add-relation-btn',
                     'clear-all-btn',
-                    'show-master-graph-btn'
+                    'show-master-graph-btn',
+                    'edit-in-growth-btn'
                 ];
                 devBtns.forEach(function(id) {
                     var btn = document.getElementById(id);
