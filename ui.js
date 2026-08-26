@@ -1193,7 +1193,10 @@ class UIManager {
         
         let coverHtml = '';
         if (content.cover) {
-            coverHtml = '<div class="video-cover"><img src="' + content.cover + '" alt="' + this.escapeHtml(content.title) + '" loading="lazy"></div>';
+            // 外部图片使用 no-referrer 避免跨域拦截，base64 不受影响
+            var isExternalUrl = content.cover.match(/^https?:\/\//);
+            var referrerAttr = isExternalUrl ? ' referrerpolicy="no-referrer"' : '';
+            coverHtml = '<div class="video-cover"><img src="' + content.cover + '" alt="' + this.escapeHtml(content.title) + '" loading="lazy"' + referrerAttr + ' onerror="this.parentElement.classList.add(\'no-cover\');this.parentElement.textContent=\'' + (content.type === 'article' ? '文章' : '无封面') + '\';this.remove();"></div>';
         } else {
             coverHtml = '<div class="video-cover no-cover">' + (content.type === 'article' ? '文章' : '无封面') + '</div>';
         }
@@ -2211,27 +2214,43 @@ class UIManager {
     }
 
     /**
-     * 处理拖拽图片
+     * 处理拖拽图片（支持从文件系统拖拽文件、从网页拖拽图片 URL）
      */
     handleDropImage(e) {
         const files = e.dataTransfer.files;
-        if (!files || files.length === 0) return;
 
-        const file = files[0];
-        
-        // 验证是否为图片
-        if (!file.type.startsWith('image/')) {
-            this.showError('请拖入图片文件');
+        // 优先处理文件系统中的图片文件
+        if (files && files.length > 0) {
+            const file = files[0];
+            if (file.type.startsWith('image/')) {
+                if (file.size > 5 * 1024 * 1024) {
+                    alert('图片文件大小不能超过5MB');
+                    return;
+                }
+                this.processImageFile(file);
+                return;
+            }
+        }
+
+        // 处理从网页拖拽的图片 URL
+        const url = e.dataTransfer.getData('text/uri-list');
+        if (url && url.match(/^https?:\/\//)) {
+            if (this.elements.videoCover) {
+                this.elements.videoCover.value = url;
+            }
+            var previewImage = document.getElementById('preview-image');
+            if (previewImage) {
+                previewImage.src = url;
+                previewImage.classList.remove('hidden');
+            }
+            if (this.elements.pasteArea) {
+                this.elements.pasteArea.innerHTML = '<p style="color: var(--primary-color);">✓ 图片链接已设置</p>';
+            }
+            this.showSuccess('图片链接已设置为封面');
             return;
         }
 
-        // 验证文件大小
-        if (file.size > 5 * 1024 * 1024) {
-            alert('图片文件大小不能超过5MB');
-            return;
-        }
-
-        this.processImageFile(file);
+        this.showError('无法识别拖入的内容，请拖入图片文件或图片链接');
     }
 
     /**

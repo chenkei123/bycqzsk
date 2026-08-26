@@ -1415,9 +1415,9 @@ await this.loadSavedGraph();
                 // ===== 分批加载：初始只加载中心 + 关系最密切的若干节点 =====
                 this._initRadialBatchLoad(nodeId);
 
-                // 显示「在生长线中编辑」按钮
+                // 显示「在生长线中编辑」按钮（仅开发者模式）
                 var editBtn = document.getElementById('edit-in-growth-btn');
-                if (editBtn) editBtn.style.display = '';
+                if (editBtn) editBtn.style.display = this.isDeveloper ? '' : 'none';
 
                 this.renderGraph();
                 this.renderNodeRelations(nodeId);

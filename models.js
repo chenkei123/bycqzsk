@@ -42,6 +42,7 @@ class ContentInfo {
             errors.push('链接格式不正确');
         }
         
+        // 封面可以是外部 URL 或 base64 data URI，空值也允许
         if (this.cover && !this.isValidUrl(this.cover)) {
             errors.push('封面图链接格式不正确');
         }
@@ -50,6 +51,11 @@ class ContentInfo {
     }
 
     isValidUrl(string) {
+        if (!string) return false;
+        // 支持 data URI（base64 图片）
+        if (string.startsWith('data:')) {
+            return string.includes(',');
+        }
         try {
             new URL(string);
             return true;
