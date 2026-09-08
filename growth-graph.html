@@ -1224,6 +1224,13 @@
     <script src="models.js"></script>
 <script src="db.js"></script>
 <script src="scan-core.js"></script>
+<script src="sync.js"></script>
+<script>
+// 生长线页面：打开时先拉取线上数据，有更新则应用后重载一次（保证图谱使用最新数据）
+document.addEventListener('DOMContentLoaded', function () {
+    if (window.KBCloudSync) { window.KBCloudSync.initLite(); }
+});
+</script>
 <script src="growth-graph.js"></script>
 </body>
 </html>

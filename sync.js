@@ -1,0 +1,834 @@
+/**
+ * 云同步模块（sync.js）
+ *
+ * 目标：让管理员（开发者模式 + 配置 GitHub Token）发布的内容，在所有设备、所有浏览器上都能看到。
+ *
+ * 原理：
+ *   1. 管理员点击「发布到线上」→ 把本地 IndexedDB 的内容（视频/文章、管理员关键词、关系图谱）
+ *      打包成 data.json，通过 GitHub Contents API 提交到仓库（chenkei123/bycqzsk 的 main 分支）。
+ *   2. 任何人打开网站（index / 生长线 / 关系图谱）→ 拉取仓库里的 data.json，
+ *      若版本比本地新则用线上数据覆盖本地库，并提示「已同步 N 条内容」。
+ *
+ * 隐私与边界：
+ *   - 游客本地的点赞、用户关键词（userTags）、搜索历史等个人数据不会被线上数据覆盖。
+ *   - 只有配置了 Token 且处于开发者模式的浏览器才能写入线上；其他访客为只读。
+ *   - Token 只保存在当前浏览器的 localStorage，不会写进代码，也不会上传。
+ */
+
+(function (global) {
+    'use strict';
+
+    var SCHEMA_VERSION = 1;
+
+    var DEFAULTS = {
+        repo: 'chenkei123/bycqzsk',
+        branch: 'main',
+        path: 'data.json'
+    };
+
+    var LS = {
+        token: 'kbSyncToken',
+        repo: 'kbSyncRepo',
+        branch: 'kbSyncBranch',
+        path: 'kbSyncPath',
+        appliedAt: 'kbSyncAppliedUpdatedAt',
+        remoteAt: 'kbSyncRemoteUpdatedAt',
+        publishedAt: 'kbSyncPublishedAt',
+        lastSource: 'kbSyncLastSource',
+        fingerprint: 'kbSyncPublishedFingerprint'
+    };
+
+    var PERSONAL_KEYS = ['userTags']; // 不同设备各自保留的字段
+
+    function log() {
+        try { console.log.apply(console, ['[云同步]'].concat(Array.prototype.slice.call(arguments))); } catch (e) {}
+    }
+    function warn() {
+        try { console.warn.apply(console, ['[云同步]'].concat(Array.prototype.slice.call(arguments))); } catch (e) {}
+    }
+
+    function lsGet(key, fallback) {
+        try {
+            var v = localStorage.getItem(key);
+            return v === null || v === undefined ? fallback : v;
+        } catch (e) { return fallback; }
+    }
+    function lsSet(key, value) {
+        try { localStorage.setItem(key, String(value)); } catch (e) {}
+    }
+
+    function getConfig() {
+        var repo = (lsGet(LS.repo, '') || DEFAULTS.repo).trim();
+        var parts = repo.split('/');
+        return {
+            token: (lsGet(LS.token, '') || '').trim(),
+            repo: repo,
+            owner: parts[0] || '',
+            name: parts[1] || '',
+            branch: (lsGet(LS.branch, '') || DEFAULTS.branch).trim(),
+            path: (lsGet(LS.path, '') || DEFAULTS.path).trim().replace(/^\/+/, '')
+        };
+    }
+
+    function setConfig(patch) {
+        if (patch.repo !== undefined) lsSet(LS.repo, patch.repo);
+        if (patch.branch !== undefined) lsSet(LS.branch, patch.branch);
+        if (patch.path !== undefined) lsSet(LS.path, patch.path);
+        if (patch.token !== undefined) lsSet(LS.token, patch.token);
+        return getConfig();
+    }
+
+    // ---------- 数据源 ----------
+
+    function buildSources(cfg) {
+        var t = Date.now();
+        var list = [
+            {
+                id: 'pages',
+                label: 'GitHub Pages',
+                url: 'https://' + cfg.owner + '.github.io/' + cfg.name + '/' + cfg.path + '?t=' + t
+            },
+            {
+                id: 'jsdelivr',
+                label: 'jsDelivr CDN',
+                url: 'https://cdn.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path + '?t=' + t
+            },
+            {
+                id: 'raw',
+                label: 'raw.githubusercontent',
+                url: 'https://raw.githubusercontent.com/' + cfg.repo + '/' + cfg.branch + '/' + cfg.path + '?t=' + t
+            }
+        ];
+        // 上一次成功的源优先，减少等待
+        var last = lsGet(LS.lastSource, '');
+        if (last) {
+            for (var i = 0; i < list.length; i++) {
+                if (list[i].id === last && i > 0) {
+                    var hit = list.splice(i, 1)[0];
+                    list.unshift(hit);
+                    break;
+                }
+            }
+        }
+        return list;
+    }
+
+    function fetchWithTimeout(url, timeout) {
+        return new Promise(function (resolve, reject) {
+            var timer = null;
+            var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            if (controller) {
+                timer = setTimeout(function () { controller.abort(); }, timeout);
+            }
+            var opts = { cache: 'no-store' };
+            if (controller) opts.signal = controller.signal;
+            fetch(url, opts).then(function (res) {
+                if (timer) clearTimeout(timer);
+                if (!res.ok) {
+                    reject(new Error('HTTP ' + res.status));
+                    return;
+                }
+                return res.text();
+            }).then(function (text) {
+                if (timer) clearTimeout(timer);
+                resolve(text);
+            }).catch(function (err) {
+                if (timer) clearTimeout(timer);
+                reject(err);
+            });
+        });
+    }
+
+    function parsePayload(text) {
+        var data = JSON.parse(text);
+        if (!data || typeof data !== 'object') throw new Error('数据格式不正确');
+        if (!Array.isArray(data.videos)) throw new Error('缺少 videos 字段');
+        return data;
+    }
+
+    /**
+     * 依次尝试各个数据源，返回 { payload, source }
+     */
+    async function fetchRemote(cfg, opts) {
+        cfg = cfg || getConfig();
+        opts = opts || {};
+        var sources = buildSources(cfg);
+        var errors = [];
+
+        // 管理员（有 Token）优先走 API：实时、不受 CDN 缓存影响、不受限流外访问限制
+        if (cfg.token) {
+            try {
+                var apiPayload = await fetchRemoteViaApi(cfg);
+                if (apiPayload) return { payload: apiPayload, source: { id: 'api', label: 'GitHub API' } };
+            } catch (e) {
+                errors.push('api: ' + e.message);
+            }
+        }
+
+        for (var i = 0; i < sources.length; i++) {
+            var src = sources[i];
+            try {
+                var text = await fetchWithTimeout(src.url, opts.timeout || 8000);
+                var payload = parsePayload(text);
+                lsSet(LS.lastSource, src.id);
+                log('拉取成功：' + src.label);
+                return { payload: payload, source: src };
+            } catch (e) {
+                warn('源不可用：' + src.label + ' → ' + e.message);
+                errors.push(src.id + ': ' + e.message);
+            }
+        }
+        var err = new Error('所有数据源均不可用（' + errors.join('；') + '）');
+        err.errors = errors;
+        throw err;
+    }
+
+    async function fetchRemoteViaApi(cfg) {
+        var url = 'https://api.github.com/repos/' + cfg.repo + '/contents/' + cfg.path + '?ref=' + encodeURIComponent(cfg.branch) + '&t=' + Date.now();
+        var res = await fetch(url, {
+            headers: {
+                'Authorization': 'Bearer ' + cfg.token,
+                'Accept': 'application/vnd.github+json'
+            },
+            cache: 'no-store'
+        });
+        if (res.status === 404) return null;
+        if (!res.ok) throw new Error('GitHub API HTTP ' + res.status);
+        var meta = await res.json();
+        if (!meta || !meta.content) return null;
+        return parsePayload(decodeBase64Utf8(meta.content.replace(/\n/g, '')));
+    }
+
+    // ---------- 编码工具 ----------
+
+    function encodeBase64Utf8(str) {
+        var bytes = new TextEncoder().encode(str);
+        var chunk = 0x8000;
+        var parts = [];
+        for (var i = 0; i < bytes.length; i += chunk) {
+            parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+        }
+        return btoa(parts.join(''));
+    }
+
+    function decodeBase64Utf8(b64) {
+        var bin = atob(b64);
+        var bytes = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder().decode(bytes);
+    }
+
+    function djb2(str) {
+        var hash = 5381;
+        for (var i = 0; i < str.length; i++) {
+            hash = ((hash << 5) + hash + str.charCodeAt(i)) >>> 0;
+        }
+        return hash.toString(36);
+    }
+
+    // ---------- 本地数据打包 / 应用 ----------
+
+    async function collectLocalData() {
+        await ensureDB();
+        var videos = await videoDB.getAllVideos();
+        var edges = [];
+        var graph = {};
+        try { edges = (await videoDB.loadRelationsEdges()) || []; } catch (e) { warn('读取关系边失败', e); }
+        try { graph = (await videoDB.listAllGraphData()) || {}; } catch (e) { warn('读取图谱数据失败', e); }
+
+        // 去掉个人数据（userTags）后再上传
+        var items = videos.map(function (v) {
+            var o = (typeof v.toObject === 'function') ? v.toObject() : Object.assign({}, v);
+            PERSONAL_KEYS.forEach(function (k) { delete o[k]; });
+            return o;
+        });
+
+        return { videos: items, relationsEdges: edges, graph: graph };
+    }
+
+    async function buildPayload() {
+        var local = await collectLocalData();
+        var payload = {
+            schema: SCHEMA_VERSION,
+            updatedAt: Date.now(),
+            counts: {
+                videos: local.videos.length,
+                edges: (local.relationsEdges || []).length,
+                graphKeys: Object.keys(local.graph || {}).length
+            },
+            videos: local.videos,
+            relationsEdges: local.relationsEdges || [],
+            graph: local.graph || {}
+        };
+        return payload;
+    }
+
+    async function fingerprint() {
+        var local = await collectLocalData();
+        var sb = [];
+        local.videos.forEach(function (v) {
+            sb.push(v.id + '|' + (v.updateDate || 0) + '|' + (v.title || '') + '|' + (v.url || ''));
+        });
+        sb.push('#edges=' + (local.relationsEdges || []).length);
+        Object.keys(local.graph || {}).sort().forEach(function (k) {
+            sb.push('#g=' + k + ':' + JSON.stringify(local.graph[k]).length);
+        });
+        return djb2(sb.join('\n'));
+    }
+
+    async function ensureDB() {
+        if (typeof initVideoDB === 'function') {
+            await initVideoDB();
+        } else if (typeof videoDB !== 'undefined' && videoDB && videoDB.init) {
+            await videoDB.init();
+        }
+        if (typeof videoDB === 'undefined' || !videoDB) throw new Error('数据库未就绪');
+        return videoDB;
+    }
+
+    /**
+     * 用线上数据覆盖本地库（保留点赞 / userTags 等个人数据）
+     */
+    async function applyPayload(payload, opts) {
+        opts = opts || {};
+        await ensureDB();
+
+        var remoteItems = (payload && Array.isArray(payload.videos)) ? payload.videos : [];
+        var localRaw = [];
+        try { localRaw = (await videoDB.getAllRawVideos()) || []; } catch (e) { localRaw = []; }
+        var localReal = localRaw.filter(function (v) { return v && !v._isSystem; });
+
+        // 保护：线上数据为空但本地有数据时，拒绝覆盖（避免误发布空数据清空所有人）
+        if (!opts.allowEmpty && remoteItems.length === 0 && localReal.length > 0) {
+            throw new Error('线上数据为空，已跳过覆盖本地数据（如需强制，请勾选「允许空数据覆盖」）');
+        }
+
+        // 保留本机的用户关键词
+        var userTagsMap = {};
+        localRaw.forEach(function (v) {
+            if (v && Array.isArray(v.userTags) && v.userTags.length) userTagsMap[v.id] = v.userTags;
+        });
+
+        var items = remoteItems.map(function (raw) {
+            var o = Object.assign({}, raw);
+            if (!o.id) o.id = 'ks_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9);
+            o.type = o.type === 'article' ? 'article' : 'video';
+            o.title = o.title || '';
+            o.url = o.url || '';
+            o.cover = o.cover || '';
+            o.desc = o.desc || '';
+            o.tags = Array.isArray(o.tags) ? o.tags : [];
+            o.userTags = userTagsMap[o.id] || [];
+            o.addDate = o.addDate || Date.now();
+            o.updateDate = o.updateDate || o.addDate;
+            return o;
+        });
+
+        var graph = (payload && payload.graph) || {};
+        var edges = (payload && payload.relationsEdges) || [];
+
+        await videoDB.replaceAllGraphData(graph);
+        await videoDB.replaceAllContent(items);
+        await videoDB.saveRelationsEdges(edges);
+
+        var updatedAt = Number(payload && payload.updatedAt) || Date.now();
+        lsSet(LS.appliedAt, updatedAt);
+        lsSet(LS.remoteAt, updatedAt);
+        lsSet(LS.fingerprint, await fingerprint());
+
+        log('已应用线上数据：' + items.length + ' 条内容，' + edges.length + ' 条关系，' + Object.keys(graph).length + ' 组图谱数据');
+        return { videos: items.length, edges: edges.length, graphKeys: Object.keys(graph).length, updatedAt: updatedAt };
+    }
+
+    /**
+     * 启动时的自动同步：有新版本就应用
+     */
+    async function syncOnStartup(opts) {
+        opts = opts || {};
+        var result = { applied: false, skipped: false, reason: '', payload: null, source: null };
+        try {
+            if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                result.skipped = true; result.reason = 'offline';
+                return result;
+            }
+            var cfg = getConfig();
+            var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 8000 });
+            result.payload = fetched.payload;
+            result.source = fetched.source;
+
+            var remoteAt = Number(fetched.payload.updatedAt) || 0;
+            var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
+            lsSet(LS.remoteAt, remoteAt);
+
+            await ensureDB();
+            var localRaw = (await videoDB.getAllRawVideos()) || [];
+            var localCount = localRaw.filter(function (v) { return v && !v._isSystem; }).length;
+
+            if (remoteAt && remoteAt === appliedAt && localCount > 0) {
+                result.skipped = true; result.reason = 'up-to-date';
+                return result;
+            }
+
+            // 管理员保护：本地有未发布的改动时，绝不用线上数据覆盖本地，避免未发布内容丢失
+            if (isDeveloper() && localCount > 0) {
+                var publishedFp = lsGet(LS.fingerprint, '');
+                var currentFp = await fingerprint();
+                if (!publishedFp || publishedFp !== currentFp) {
+                    result.skipped = true;
+                    result.reason = 'local-unpublished';
+                    log('检测到本地有未发布的改动，已跳过自动覆盖（请到「云同步」面板发布后再拉取）');
+                    return result;
+                }
+            }
+
+            var applied = await applyPayload(fetched.payload, { allowEmpty: localCount === 0 });
+            result.applied = true;
+            result.stats = applied;
+            return result;
+        } catch (e) {
+            result.error = e;
+            result.reason = e && e.message ? e.message : String(e);
+            warn('自动同步未成功：' + result.reason);
+            return result;
+        }
+    }
+
+    // ---------- 发布 ----------
+
+    async function publish(opts) {
+        opts = opts || {};
+        var cfg = getConfig();
+        if (!cfg.token) throw new Error('尚未配置 GitHub Token，无法发布');
+
+        if (!opts.skipRemoteCheck) {
+            try {
+                var fetched = await fetchRemote(cfg, { timeout: 8000 });
+                var remoteAt = Number(fetched.payload.updatedAt) || 0;
+                var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
+                // 线上比本地已知版本新，且本地还没同步过这份新数据 → 警告
+                if (remoteAt && remoteAt > appliedAt && !opts.force) {
+                    var e = new Error('REMOTE_NEWER');
+                    e.remoteUpdatedAt = remoteAt;
+                    throw e;
+                }
+            } catch (err) {
+                if (err && err.message === 'REMOTE_NEWER') throw err;
+                // 拉取失败（比如 data.json 还不存在）不阻塞发布
+                log('发布前检查线上数据失败，继续发布：' + err.message);
+            }
+        }
+
+        var payload = await buildPayload();
+        var json = JSON.stringify(payload);
+
+        // 体积保护：GitHub 单文件上限 100MB，超过 25MB 时自动剔除 base64 封面
+        var strippedCovers = 0;
+        var sizeBytes = new Blob([json]).size;
+        if (sizeBytes > 25 * 1024 * 1024) {
+            warn('数据体积过大（' + (sizeBytes / 1024 / 1024).toFixed(1) + 'MB），自动剔除 base64 封面');
+            payload.videos = payload.videos.map(function (v) {
+                if (v.cover && typeof v.cover === 'string' && v.cover.indexOf('data:') === 0) {
+                    strippedCovers++;
+                    var o = Object.assign({}, v);
+                    o.cover = '';
+                    return o;
+                }
+                return v;
+            });
+            json = JSON.stringify(payload);
+            sizeBytes = new Blob([json]).size;
+        }
+        if (sizeBytes > 90 * 1024 * 1024) {
+            throw new Error('数据体积 ' + (sizeBytes / 1024 / 1024).toFixed(1) + 'MB，超过 GitHub 单文件上限，发布已中止');
+        }
+
+        var api = 'https://api.github.com/repos/' + cfg.repo + '/contents/' + cfg.path;
+        var sha = null;
+        try {
+            var metaRes = await fetch(api + '?ref=' + encodeURIComponent(cfg.branch), {
+                headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json' },
+                cache: 'no-store'
+            });
+            if (metaRes.ok) {
+                var meta = await metaRes.json();
+                sha = meta && meta.sha ? meta.sha : null;
+            }
+        } catch (e) { /* 忽略：文件可能不存在 */ }
+
+        var now = new Date();
+        var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+        var stamp = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+        var body = {
+            message: 'chore(data): 更新知识库数据 ' + payload.videos.length + ' 条 @ ' + stamp,
+            content: encodeBase64Utf8(json),
+            branch: cfg.branch
+        };
+        if (sha) body.sha = sha;
+
+        var res = await fetch(api, {
+            method: 'PUT',
+            headers: {
+                'Authorization': 'Bearer ' + cfg.token,
+                'Accept': 'application/vnd.github+json',
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+        });
+
+        if (!res.ok) {
+            var detail = '';
+            try { var j = await res.json(); detail = (j && j.message) ? j.message : ''; } catch (e) {}
+            throw new Error('提交失败：HTTP ' + res.status + (detail ? ' - ' + detail : ''));
+        }
+
+        lsSet(LS.publishedAt, payload.updatedAt);
+        lsSet(LS.remoteAt, payload.updatedAt);
+        lsSet(LS.appliedAt, payload.updatedAt);
+        lsSet(LS.fingerprint, await fingerprint());
+
+        // 刷新 jsDelivr 缓存（失败不影响发布结果）
+        var purged = false;
+        try {
+            var purgeRes = await fetch('https://purge.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path, { method: 'POST' });
+            purged = purgeRes.ok;
+        } catch (e) {}
+
+        return {
+            updatedAt: payload.updatedAt,
+            videos: payload.videos.length,
+            edges: payload.relationsEdges.length,
+            graphKeys: Object.keys(payload.graph).length,
+            sizeKB: Math.round(sizeBytes / 1024),
+            strippedCovers: strippedCovers,
+            purged: purged
+        };
+    }
+
+    async function pullFromRemote(opts) {
+        opts = opts || {};
+        var cfg = getConfig();
+        var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 10000 });
+        var stats = await applyPayload(fetched.payload, { allowEmpty: !!opts.allowEmpty });
+        return { stats: stats, source: fetched.source };
+    }
+
+    async function getStatus() {
+        await ensureDB();
+        var cfg = getConfig();
+        var videos = await videoDB.getAllVideos();
+        var fp = await fingerprint();
+        var publishedFp = lsGet(LS.fingerprint, '');
+        return {
+            configured: !!cfg.token,
+            repo: cfg.repo,
+            branch: cfg.branch,
+            path: cfg.path,
+            localCount: videos.length,
+            remoteUpdatedAt: Number(lsGet(LS.remoteAt, '0')) || 0,
+            appliedUpdatedAt: Number(lsGet(LS.appliedAt, '0')) || 0,
+            publishedAt: Number(lsGet(LS.publishedAt, '0')) || 0,
+            hasUnpublished: publishedFp ? (publishedFp !== fp) : (videos.length > 0)
+        };
+    }
+
+    // ---------- 提示条 ----------
+
+    function toast(message, type, duration) {
+        try {
+            if (typeof uiManager !== 'undefined' && uiManager && typeof uiManager.showToast === 'function') {
+                uiManager.showToast(message, type || 'info');
+                return;
+            }
+        } catch (e) {}
+        var el = document.createElement('div');
+        var bg = type === 'error' ? '#e74c3c' : (type === 'success' ? '#27ae60' : '#34495e');
+        el.textContent = message;
+        el.style.cssText = 'position:fixed;right:20px;bottom:24px;z-index:999999;max-width:60vw;background:' + bg +
+            ';color:#fff;padding:12px 16px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.2);font-size:14px;line-height:1.5;opacity:0;transition:opacity .3s;white-space:pre-wrap;';
+        document.body.appendChild(el);
+        requestAnimationFrame(function () { el.style.opacity = '1'; });
+        setTimeout(function () {
+            el.style.opacity = '0';
+            setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 300);
+        }, duration || 4000);
+    }
+
+    function formatTime(ts) {
+        if (!ts) return '未知';
+        var d = new Date(Number(ts));
+        if (isNaN(d.getTime())) return '未知';
+        var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+        return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    // ---------- 管理员面板 ----------
+
+    function isDeveloper() {
+        try { return localStorage.getItem('developerMode') === 'true'; } catch (e) { return false; }
+    }
+
+    function injectStyles() {
+        if (document.getElementById('kbsync-style')) return;
+        var css = [
+            '.kbsync-mask{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:999990;display:flex;align-items:center;justify-content:center;padding:20px;}',
+            '.kbsync-modal{background:#fff;color:#2c3e50;border-radius:12px;max-width:520px;width:100%;max-height:86vh;overflow:auto;padding:22px 24px;box-shadow:0 18px 50px rgba(0,0,0,.25);font-size:14px;line-height:1.7;}',
+            '.kbsync-modal h3{margin:0 0 14px;font-size:18px;}',
+            '.kbsync-row{margin-bottom:12px;}',
+            '.kbsync-row label{display:block;font-size:12px;color:#7f8c8d;margin-bottom:4px;}',
+            '.kbsync-row input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #dcdfe6;border-radius:6px;font-size:13px;font-family:inherit;}',
+            '.kbsync-status{background:#f7f9fa;border:1px solid #eaeef0;border-radius:8px;padding:10px 12px;margin-bottom:14px;font-size:13px;}',
+            '.kbsync-status b{color:#2c3e50;}',
+            '.kbsync-btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;}',
+            '.kbsync-btns button{border:none;border-radius:6px;padding:9px 14px;font-size:13px;cursor:pointer;font-family:inherit;}',
+            '.kbsync-btn-primary{background:#3498db;color:#fff;}',
+            '.kbsync-btn-warn{background:#e67e22;color:#fff;}',
+            '.kbsync-btn-ghost{background:#ecf0f1;color:#34495e;}',
+            '.kbsync-btn-danger{background:#e74c3c;color:#fff;}',
+            '.kbsync-log{margin-top:14px;background:#1e272e;color:#dfe6e9;border-radius:8px;padding:10px 12px;font-size:12px;max-height:180px;overflow:auto;white-space:pre-wrap;font-family:Consolas,Monaco,monospace;}',
+            '.kbsync-hint{font-size:12px;color:#95a5a6;margin-top:8px;}'
+        ].join('');
+        var style = document.createElement('style');
+        style.id = 'kbsync-style';
+        style.textContent = css;
+        document.head.appendChild(style);
+    }
+
+    function openPanel() {
+        injectStyles();
+        if (document.getElementById('kbsync-modal')) return;
+        var cfg = getConfig();
+
+        var mask = document.createElement('div');
+        mask.className = 'kbsync-mask';
+        mask.id = 'kbsync-modal';
+        mask.innerHTML = [
+            '<div class="kbsync-modal">',
+            '  <h3>云同步（发布内容到线上）</h3>',
+            '  <div class="kbsync-status" id="kbsync-status">正在读取状态…</div>',
+            '  <div class="kbsync-row"><label>GitHub 仓库（owner/repo）</label><input id="kbsync-repo" value="' + cfg.repo + '"></div>',
+            '  <div class="kbsync-row"><label>分支</label><input id="kbsync-branch" value="' + cfg.branch + '"></div>',
+            '  <div class="kbsync-row"><label>数据文件路径</label><input id="kbsync-path" value="' + cfg.path + '"></div>',
+            '  <div class="kbsync-row"><label>GitHub Token（fine-grained，仅该仓库 Contents 读写；只存本机浏览器）</label><input id="kbsync-token" type="password" placeholder="github_pat_..." value="' + cfg.token + '"></div>',
+            '  <div class="kbsync-btns">',
+            '    <button class="kbsync-btn-primary" id="kbsync-publish">发布到线上</button>',
+            '    <button class="kbsync-btn-warn" id="kbsync-pull">从线上拉取并覆盖本地</button>',
+            '    <button class="kbsync-btn-ghost" id="kbsync-check">检测线上更新</button>',
+            '    <button class="kbsync-btn-ghost" id="kbsync-save">仅保存配置</button>',
+            '    <button class="kbsync-btn-danger" id="kbsync-clear">清除 Token</button>',
+            '    <button class="kbsync-btn-ghost" id="kbsync-close">关闭</button>',
+            '  </div>',
+            '  <div class="kbsync-log" id="kbsync-log"></div>',
+            '  <div class="kbsync-hint">发布后，任何设备刷新页面都会自动拉取最新数据；游客为只读，点赞与用户关键词保留在各人本机。</div>',
+            '</div>'
+        ].join('');
+
+        document.body.appendChild(mask);
+
+        var logBox = mask.querySelector('#kbsync-log');
+        var statusBox = mask.querySelector('#kbsync-status');
+        var writeLog = function (line) {
+            logBox.textContent += line + '\n';
+            logBox.scrollTop = logBox.scrollHeight;
+        };
+        var buttons = mask.querySelectorAll('button');
+        var setBusy = function (busy) {
+            for (var i = 0; i < buttons.length; i++) buttons[i].disabled = busy;
+        };
+
+        var refreshStatus = async function () {
+            try {
+                var st = await getStatus();
+                statusBox.innerHTML = [
+                    '仓库：<b>' + st.repo + '</b>（' + st.branch + ' / ' + st.path + '）',
+                    'Token：<b>' + (st.configured ? '已配置' : '未配置') + '</b>',
+                    '本地内容：<b>' + st.localCount + '</b> 条',
+                    '线上版本时间：<b>' + formatTime(st.remoteUpdatedAt) + '</b>',
+                    '上次发布时间：<b>' + formatTime(st.publishedAt) + '</b>',
+                    '本地改动：<b>' + (st.hasUnpublished ? '有未发布的改动' : '已与线上一致') + '</b>'
+                ].join('<br>');
+            } catch (e) {
+                statusBox.textContent = '读取状态失败：' + e.message;
+            }
+        };
+        refreshStatus();
+
+        var readForm = function () {
+            setConfig({
+                repo: mask.querySelector('#kbsync-repo').value.trim() || DEFAULTS.repo,
+                branch: mask.querySelector('#kbsync-branch').value.trim() || DEFAULTS.branch,
+                path: mask.querySelector('#kbsync-path').value.trim() || DEFAULTS.path,
+                token: mask.querySelector('#kbsync-token').value.trim()
+            });
+            return getConfig();
+        };
+
+        mask.querySelector('#kbsync-close').onclick = function () { mask.remove(); };
+        mask.onclick = function (e) { if (e.target === mask) mask.remove(); };
+
+        mask.querySelector('#kbsync-save').onclick = function () {
+            readForm();
+            writeLog('配置已保存到本机');
+            refreshStatus();
+            toast('配置已保存', 'success');
+        };
+
+        mask.querySelector('#kbsync-clear').onclick = function () {
+            try { localStorage.removeItem(LS.token); } catch (e) {}
+            mask.querySelector('#kbsync-token').value = '';
+            writeLog('Token 已清除');
+            refreshStatus();
+        };
+
+        mask.querySelector('#kbsync-check').onclick = async function () {
+            setBusy(true);
+            writeLog('正在检测线上数据…');
+            try {
+                var fetched = await fetchRemote(readForm(), { timeout: 10000 });
+                var remoteAt = Number(fetched.payload.updatedAt) || 0;
+                var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
+                writeLog('线上版本：' + formatTime(remoteAt) + '（' + ((fetched.payload.videos || []).length) + ' 条），来源：' + fetched.source.label);
+                writeLog('本地已应用版本：' + formatTime(appliedAt));
+                writeLog(remoteAt > appliedAt ? '线上比本地新，刷新页面即可自动同步' : '本地已是最新');
+                refreshStatus();
+            } catch (e) {
+                writeLog('检测失败：' + e.message);
+            }
+            setBusy(false);
+        };
+
+        mask.querySelector('#kbsync-pull').onclick = async function () {
+            if (!confirm('将用线上数据覆盖本机内容（点赞与用户关键词会保留）。确定继续？')) return;
+            setBusy(true);
+            writeLog('正在从线上拉取…');
+            try {
+                var r = await pullFromRemote({ allowEmpty: false });
+                writeLog('拉取完成：' + r.stats.videos + ' 条内容 / ' + r.stats.edges + ' 条关系 / ' + r.stats.graphKeys + ' 组图谱数据（来源：' + r.source.label + '）');
+                toast('已从线上拉取 ' + r.stats.videos + ' 条内容', 'success');
+                refreshStatus();
+                setTimeout(function () { location.reload(); }, 1200);
+            } catch (e) {
+                writeLog('拉取失败：' + e.message);
+                toast('拉取失败：' + e.message, 'error');
+            }
+            setBusy(false);
+        };
+
+        mask.querySelector('#kbsync-publish').onclick = async function () {
+            var c = readForm();
+            if (!c.token) { toast('请先填写 GitHub Token', 'error'); writeLog('未填写 Token，无法发布'); return; }
+            if (!confirm('将把本机 ' + (await getStatus()).localCount + ' 条内容发布到线上，覆盖仓库里的 ' + c.path + '。确定继续？')) return;
+            setBusy(true);
+            writeLog('正在发布…');
+            try {
+                var r = await publish({});
+                writeLog('发布成功：' + r.videos + ' 条内容 / ' + r.edges + ' 条关系 / ' + r.graphKeys + ' 组图谱，体积 ' + r.sizeKB + ' KB');
+                if (r.strippedCovers) writeLog('注意：体积过大，已剔除 ' + r.strippedCovers + ' 个 base64 封面');
+                writeLog('jsDelivr 缓存刷新：' + (r.purged ? '成功' : '未执行（不影响 Pages 与 raw 源）'));
+                toast('发布成功：' + r.videos + ' 条内容已上线', 'success');
+                refreshStatus();
+            } catch (e) {
+                if (e && e.message === 'REMOTE_NEWER') {
+                    writeLog('线上版本（' + formatTime(e.remoteUpdatedAt) + '）比本机更新。请先点「从线上拉取并覆盖本地」合并后再发布；确实要用本机覆盖则再点一次发布。');
+                    if (confirm('线上数据比本机新。仍要用本机数据覆盖线上吗？')) {
+                        writeLog('已确认强制覆盖，重新发布…');
+                        try {
+                            var r2 = await publish({ force: true, skipRemoteCheck: true });
+                            writeLog('强制发布成功：' + r2.videos + ' 条内容');
+                            toast('已强制发布 ' + r2.videos + ' 条内容', 'success');
+                            refreshStatus();
+                        } catch (e2) {
+                            writeLog('强制发布失败：' + e2.message);
+                            toast('发布失败：' + e2.message, 'error');
+                        }
+                    }
+                } else {
+                    writeLog('发布失败：' + e.message);
+                    toast('发布失败：' + e.message, 'error');
+                }
+            }
+            setBusy(false);
+        };
+    }
+
+    function injectAdminButton() {
+        if (!isDeveloper()) return;
+        if (document.getElementById('cloud-sync-btn')) return;
+        var host = document.querySelector('.actions-section');
+        if (!host) return;
+        var btn = document.createElement('button');
+        btn.id = 'cloud-sync-btn';
+        btn.className = 'btn btn-secondary';
+        btn.textContent = '云同步';
+        btn.onclick = openPanel;
+        host.appendChild(btn);
+    }
+
+    // ---------- 页面装配 ----------
+
+    async function init(opts) {
+        opts = opts || {};
+        injectAdminButton();
+        if (opts.autoSync === false) return null;
+
+        var result = await syncOnStartup({ timeout: opts.timeout || 8000 });
+
+        if (result.applied && result.stats) {
+            var msg = '已同步线上内容：' + result.stats.videos + ' 条（更新于 ' + formatTime(result.stats.updatedAt) + '）';
+            toast(msg, 'success', 5000);
+            try {
+                if (typeof coreService !== 'undefined' && coreService) {
+                    await coreService.refreshVideoCache();
+                    await coreService.updateSearchIndex();
+                }
+                if (typeof uiManager !== 'undefined' && uiManager && typeof uiManager.renderCurrentView === 'function') {
+                    await uiManager.renderCurrentView();
+                }
+            } catch (e) { warn('刷新界面失败', e); }
+        } else if (result.reason === 'local-unpublished') {
+            toast('本地有未发布的改动，已跳过自动同步。请到「云同步」发布后再拉取线上数据。', 'info', 6000);
+        } else if (result.error && !result.skipped) {
+            // 拉取失败时静默处理，不影响离线使用
+            log('本次未同步：' + result.reason);
+        }
+        return result;
+    }
+
+    /**
+     * 子页面（生长线 / 关系图谱）用的轻量版：有更新就应用并重载一次
+     */
+    async function initLite() {
+        var result = await syncOnStartup({ timeout: 8000 });
+        if (result.applied && result.stats) {
+            var flag = 'kbSyncReloadedAt';
+            var last = lsGet(flag, '0');
+            if (String(result.stats.updatedAt) !== last) {
+                lsSet(flag, result.stats.updatedAt);
+                try { sessionStorage.setItem('kbSyncReloadedAt', String(result.stats.updatedAt)); } catch (e) {}
+                toast('已同步线上内容，正在刷新…', 'success', 3000);
+                setTimeout(function () { location.reload(); }, 800);
+                return result;
+            }
+        }
+        return result;
+    }
+
+    global.KBCloudSync = {
+        init: init,
+        initLite: initLite,
+        syncOnStartup: syncOnStartup,
+        publish: publish,
+        pull: pullFromRemote,
+        applyPayload: applyPayload,
+        fetchRemote: fetchRemote,
+        buildPayload: buildPayload,
+        getStatus: getStatus,
+        fingerprint: fingerprint,
+        getConfig: getConfig,
+        setConfig: setConfig,
+        openPanel: openPanel,
+        toast: toast,
+        formatTime: formatTime
+    };
+
+    log('模块已加载');
+})(window);

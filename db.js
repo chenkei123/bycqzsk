@@ -656,6 +656,83 @@ class VideoDatabase {
         });
     }
 
+    // ===== 云同步支持（sync.js 使用） =====
+
+    /**
+     * 获取 videos 存储中的全部原始记录（含系统记录）
+     */
+    async getAllRawVideos() {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(['videos'], 'readonly');
+            const request = transaction.objectStore('videos').getAll();
+            request.onsuccess = () => resolve(request.result || []);
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    /**
+     * 用给定列表整体替换 videos 存储内容（点赞数据在 likes 存储，不受影响）
+     */
+    async replaceAllContent(items) {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(['videos'], 'readwrite');
+            const store = transaction.objectStore('videos');
+            const clearRequest = store.clear();
+            clearRequest.onerror = () => reject(clearRequest.error);
+            clearRequest.onsuccess = () => {
+                let count = 0;
+                (items || []).forEach(item => {
+                    store.put(item);
+                    count++;
+                });
+                transaction.oncomplete = () => resolve(count);
+                transaction.onerror = () => reject(transaction.error);
+            };
+        });
+    }
+
+    /**
+     * 导出全部图谱数据（key → data）
+     */
+    async listAllGraphData() {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(['__kb_graph__'], 'readonly');
+            const request = transaction.objectStore('__kb_graph__').getAll();
+            request.onsuccess = () => {
+                const out = {};
+                (request.result || []).forEach(row => {
+                    if (row && row.key) out[row.key] = row.data;
+                });
+                resolve(out);
+            };
+            request.onerror = () => reject(request.error);
+        });
+    }
+
+    /**
+     * 用给定对象整体替换图谱数据
+     */
+    async replaceAllGraphData(obj) {
+        const db = await this.getDB();
+        return new Promise((resolve, reject) => {
+            const transaction = db.transaction(['__kb_graph__'], 'readwrite');
+            const store = transaction.objectStore('__kb_graph__');
+            const clearRequest = store.clear();
+            clearRequest.onerror = () => reject(clearRequest.error);
+            clearRequest.onsuccess = () => {
+                const keys = Object.keys(obj || {});
+                keys.forEach(k => {
+                    store.put({ key: k, data: obj[k], savedAt: Date.now() });
+                });
+                transaction.oncomplete = () => resolve(keys.length);
+                transaction.onerror = () => reject(transaction.error);
+            };
+        });
+    }
+
     // ===== 版本4：图数据读写（从 localStorage 迁移至此） =====
 
     async saveGraphData(key, data) {

@@ -22,7 +22,24 @@ class LearningPlatformApp {
             
             console.log('初始化核心服务...');
             initCoreService();
-            
+
+            // 先把 localStorage 里的旧数据搬进 IndexedDB，避免旧副本覆盖即将同步下来的线上数据
+            try {
+                await migrateLocalStorageToIndexedDB();
+            } catch (e) {
+                console.warn('数据迁移失败（不影响启动）:', e);
+            }
+
+            // 云同步：拉取仓库里的 data.json。首次访问 / 换设备 / 换浏览器时自动填充本地库，
+            // 之后只有线上版本比本地新才会覆盖。失败静默处理，不影响离线使用。
+            if (window.KBCloudSync) {
+                try {
+                    this.syncResult = await window.KBCloudSync.init({ timeout: 8000 });
+                } catch (e) {
+                    console.warn('云同步未生效（不影响使用）:', e);
+                }
+            }
+
             console.log('初始化UI管理器...');
             initUIManager();
 
@@ -324,10 +341,9 @@ class LearningPlatformApp {
 // 应用启动
 document.addEventListener('DOMContentLoaded', async () => {
     try {
-        // 等待所有脚本加载完成
+        // FlexSearch 用于增强搜索，加载失败时降级为简单搜索，不再阻断整个应用启动
         if (typeof FlexSearch === 'undefined') {
-            console.error('FlexSearch库加载失败');
-            return;
+            console.warn('FlexSearch 未加载，搜索降级为简单匹配（不影响浏览与云同步）');
         }
 
         // 创建并启动应用
