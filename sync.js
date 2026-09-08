@@ -236,6 +236,14 @@
         try { edges = (await videoDB.loadRelationsEdges()) || []; } catch (e) { warn('读取关系边失败', e); }
         try { graph = (await videoDB.listAllGraphData()) || {}; } catch (e) { warn('读取图谱数据失败', e); }
 
+        // 分类（存于 localStorage.videoCategories；不同步的话其他设备上视频会「不在任何分类里」）
+        var categories = [];
+        try {
+            var rawCats = localStorage.getItem('videoCategories');
+            categories = rawCats ? JSON.parse(rawCats) : [];
+        } catch (e) { warn('读取分类数据失败', e); }
+        if (!Array.isArray(categories)) categories = [];
+
         // 去掉个人数据（userTags）后再上传
         var items = videos.map(function (v) {
             var o = (typeof v.toObject === 'function') ? v.toObject() : Object.assign({}, v);
@@ -243,7 +251,7 @@
             return o;
         });
 
-        return { videos: items, relationsEdges: edges, graph: graph };
+        return { videos: items, relationsEdges: edges, graph: graph, categories: categories };
     }
 
     async function buildPayload() {
@@ -254,11 +262,13 @@
             counts: {
                 videos: local.videos.length,
                 edges: (local.relationsEdges || []).length,
-                graphKeys: Object.keys(local.graph || {}).length
+                graphKeys: Object.keys(local.graph || {}).length,
+                categories: (local.categories || []).length
             },
             videos: local.videos,
             relationsEdges: local.relationsEdges || [],
-            graph: local.graph || {}
+            graph: local.graph || {},
+            categories: local.categories || []
         };
         return payload;
     }
@@ -270,6 +280,7 @@
             sb.push(v.id + '|' + (v.updateDate || 0) + '|' + (v.title || '') + '|' + (v.url || ''));
         });
         sb.push('#edges=' + (local.relationsEdges || []).length);
+        sb.push('#cats=' + JSON.stringify(local.categories || []));
         Object.keys(local.graph || {}).sort().forEach(function (k) {
             sb.push('#g=' + k + ':' + JSON.stringify(local.graph[k]).length);
         });
@@ -331,13 +342,32 @@
         await videoDB.replaceAllContent(items);
         await videoDB.saveRelationsEdges(edges);
 
+        // 分类：线上为权威（分类只有管理员能建，游客没有自己的分类，覆盖是安全的）
+        var categories = (payload && Array.isArray(payload.categories)) ? payload.categories : null;
+        if (categories) {
+            try {
+                localStorage.setItem('videoCategories', JSON.stringify(categories));
+                // UI 已存在时立即重新载入（启动时 UIManager 还没初始化，会自动读到这份数据）
+                if (typeof uiManager !== 'undefined' && uiManager && typeof uiManager.loadCategories === 'function') {
+                    uiManager.loadCategories();
+                }
+            } catch (e) { warn('写入分类数据失败', e); }
+        }
+
         var updatedAt = Number(payload && payload.updatedAt) || Date.now();
         lsSet(LS.appliedAt, updatedAt);
         lsSet(LS.remoteAt, updatedAt);
         lsSet(LS.fingerprint, await fingerprint());
 
-        log('已应用线上数据：' + items.length + ' 条内容，' + edges.length + ' 条关系，' + Object.keys(graph).length + ' 组图谱数据');
-        return { videos: items.length, edges: edges.length, graphKeys: Object.keys(graph).length, updatedAt: updatedAt };
+        log('已应用线上数据：' + items.length + ' 条内容，' + edges.length + ' 条关系，' +
+            Object.keys(graph).length + ' 组图谱数据，' + (categories ? categories.length : 0) + ' 个分类');
+        return {
+            videos: items.length,
+            edges: edges.length,
+            graphKeys: Object.keys(graph).length,
+            categories: categories ? categories.length : 0,
+            updatedAt: updatedAt
+        };
     }
 
     /**
@@ -498,6 +528,7 @@
             videos: payload.videos.length,
             edges: payload.relationsEdges.length,
             graphKeys: Object.keys(payload.graph).length,
+            categories: payload.categories.length,
             sizeKB: Math.round(sizeBytes / 1024),
             strippedCovers: strippedCovers,
             purged: purged
@@ -524,6 +555,7 @@
             branch: cfg.branch,
             path: cfg.path,
             localCount: videos.length,
+            categoryCount: (await collectLocalData()).categories.length,
             remoteUpdatedAt: Number(lsGet(LS.remoteAt, '0')) || 0,
             appliedUpdatedAt: Number(lsGet(LS.appliedAt, '0')) || 0,
             publishedAt: Number(lsGet(LS.publishedAt, '0')) || 0,
@@ -641,7 +673,7 @@
                 statusBox.innerHTML = [
                     '仓库：<b>' + st.repo + '</b>（' + st.branch + ' / ' + st.path + '）',
                     'Token：<b>' + (st.configured ? '已配置' : '未配置') + '</b>',
-                    '本地内容：<b>' + st.localCount + '</b> 条',
+                    '本地内容：<b>' + st.localCount + '</b> 条（<b>' + st.categoryCount + '</b> 个分类）',
                     '线上版本时间：<b>' + formatTime(st.remoteUpdatedAt) + '</b>',
                     '上次发布时间：<b>' + formatTime(st.publishedAt) + '</b>',
                     '本地改动：<b>' + (st.hasUnpublished ? '有未发布的改动' : '已与线上一致') + '</b>'
@@ -702,7 +734,8 @@
             writeLog('正在从线上拉取…');
             try {
                 var r = await pullFromRemote({ allowEmpty: false });
-                writeLog('拉取完成：' + r.stats.videos + ' 条内容 / ' + r.stats.edges + ' 条关系 / ' + r.stats.graphKeys + ' 组图谱数据（来源：' + r.source.label + '）');
+                writeLog('拉取完成：' + r.stats.videos + ' 条内容 / ' + r.stats.categories + ' 个分类 / ' +
+                    r.stats.edges + ' 条关系 / ' + r.stats.graphKeys + ' 组图谱数据（来源：' + r.source.label + '）');
                 toast('已从线上拉取 ' + r.stats.videos + ' 条内容', 'success');
                 refreshStatus();
                 setTimeout(function () { location.reload(); }, 1200);
@@ -721,7 +754,8 @@
             writeLog('正在发布…');
             try {
                 var r = await publish({});
-                writeLog('发布成功：' + r.videos + ' 条内容 / ' + r.edges + ' 条关系 / ' + r.graphKeys + ' 组图谱，体积 ' + r.sizeKB + ' KB');
+                writeLog('发布成功：' + r.videos + ' 条内容 / ' + r.categories + ' 个分类 / ' +
+                    r.edges + ' 条关系 / ' + r.graphKeys + ' 组图谱，体积 ' + r.sizeKB + ' KB');
                 if (r.strippedCovers) writeLog('注意：体积过大，已剔除 ' + r.strippedCovers + ' 个 base64 封面');
                 writeLog('jsDelivr 缓存刷新：' + (r.purged ? '成功' : '未执行（不影响 Pages 与 raw 源）'));
                 toast('发布成功：' + r.videos + ' 条内容已上线', 'success');
