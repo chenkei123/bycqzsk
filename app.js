@@ -144,7 +144,7 @@ class LearningPlatformApp {
         return new Promise(function (resolve, reject) {
             var s = document.createElement('script');
             // 动态加载也带版本号，避免浏览器缓存旧脚本造成新旧混用
-            s.src = src + (src.indexOf('?') >= 0 ? '&' : '?') + 'v=20261209';
+            s.src = src + (src.indexOf('?') >= 0 ? '&' : '?') + 'v=20261209c';
             s.onload = function () { resolve(); };
             s.onerror = function () { reject(new Error('脚本加载失败: ' + src)); };
             document.head.appendChild(s);
