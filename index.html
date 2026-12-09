@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>比翼苍穹考据整理网站</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=20261209">
     <!-- 封面图床预连接：降低首屏卡片图片首包延迟 -->
     <link rel="preconnect" href="https://i0.hdslb.com" crossorigin>
     <link rel="preconnect" href="https://i1.hdslb.com" crossorigin>
@@ -390,14 +390,16 @@
 
     <!-- 脚本引入 -->
     <!-- 本地 vendored 库（CDN 兜底：不再依赖外部 CDN 可达性）+ 全量 defer：脚本不阻塞首屏解析，按序执行 -->
-    <script src="vendor/flexsearch.bundle.js" defer></script>
-    <script src="vendor/pinyin-pro.min.js" defer></script>
-    <script src="models.js" defer></script>
-    <script src="db.js" defer></script>
-    <script src="db-meta.js" defer></script>
-    <script src="core.js" defer></script>
-    <script src="dev-mode.js" defer></script>
-    <script src="ui.js" defer></script>
-    <script src="app.js" defer></script>
+    <!-- ?v= 用于强制刷新缓存：避免浏览器「旧 app.js + 新 index.html」混用导致 BilibiliCrawler is not defined -->
+    <script src="vendor/flexsearch.bundle.js?v=20261209" defer></script>
+    <script src="vendor/pinyin-pro.min.js?v=20261209" defer></script>
+    <script src="models.js?v=20261209" defer></script>
+    <script src="db.js?v=20261209" defer></script>
+    <script src="db-meta.js?v=20261209" defer></script>
+    <script src="core.js?v=20261209" defer></script>
+    <script src="dev-mode.js?v=20261209" defer></script>
+    <script src="bilibili-crawler.js?v=20261209" defer></script>
+    <script src="ui.js?v=20261209" defer></script>
+    <script src="app.js?v=20261209" defer></script>
 </body>
 </html>

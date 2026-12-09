@@ -143,7 +143,8 @@ class LearningPlatformApp {
     _loadScript(src) {
         return new Promise(function (resolve, reject) {
             var s = document.createElement('script');
-            s.src = src;
+            // 动态加载也带版本号，避免浏览器缓存旧脚本造成新旧混用
+            s.src = src + (src.indexOf('?') >= 0 ? '&' : '?') + 'v=20261209';
             s.onload = function () { resolve(); };
             s.onerror = function () { reject(new Error('脚本加载失败: ' + src)); };
             document.head.appendChild(s);
@@ -179,6 +180,12 @@ class LearningPlatformApp {
             try {
                 if (typeof BilibiliCrawler === 'undefined') {
                     await self._loadScript('bilibili-crawler.js');
+                }
+                // 脚本加载成功但没定义类（例如被缓存/网络返回了错误页面）时不要抛错，
+                // 否则会中断整个启动流程，页面看起来像「初始化失败」
+                if (typeof BilibiliCrawler === 'undefined') {
+                    console.warn('[空闲预载] bilibili-crawler.js 未定义 BilibiliCrawler，跳过爬虫初始化（不影响浏览）');
+                    return;
                 }
                 self.bilibiliCrawler = new BilibiliCrawler();
                 await self.bilibiliCrawler.init(coreService);

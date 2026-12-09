@@ -757,7 +757,23 @@
         // 构建目标 URL（移除 hash 避免重复）
         const baseUrl = kbUrl.split('#')[0];
         const target = baseUrl + '#kbimport=' + encodeURIComponent(payload);
-        
+
+        // 如果知识库页面本来就开着（本页由它用 window.open 打开，opener 仍在），
+        // 直接把数据 postMessage 回去，不再新开标签页。
+        try {
+            if (window.opener && !window.opener.closed) {
+                var kbOrigin = '*';
+                try { kbOrigin = new URL(kbUrl).origin; } catch (e) {}
+                window.opener.postMessage({ __kbImport: true, importData: importData }, kbOrigin);
+                try { window.opener.focus(); } catch (e) {}
+                setStatus('已把 ' + selected.length + ' 条内容发送到已打开的知识库页面');
+                alert('已把 ' + selected.length + ' 条内容发送到已打开的知识库页面，请回到该页面确认导入');
+                return;
+            }
+        } catch (e) {
+            console.warn('[知识库] 发送到已打开页面失败，回退到新标签页:', e);
+        }
+
         console.log('[知识库] 正在跳转到:', target);
         
         // 尝试多种方式打开

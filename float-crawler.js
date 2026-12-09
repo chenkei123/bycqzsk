@@ -12,8 +12,39 @@ class FloatCrawler {
         this.itemsPerPage = 20;
         this.initDOM();
         this.bindEvents();
+        this.bindImportBridge();
         this.checkImportHash();
         this.updateVisibility();
+    }
+
+    /**
+     * 接收 B 站页面爬完后 postMessage 回来的导入数据。
+     * 场景：知识库页面已经开着，B 站页面是它用 window.open 打开的，
+     * 爬完直接发回这个已打开的页面，不再新开标签页。
+     * 只接受 bilibili.com 域发来的消息，并校验数据结构。
+     */
+    bindImportBridge() {
+        if (this._importBridgeBound) return;
+        this._importBridgeBound = true;
+        window.addEventListener('message', (event) => {
+            try {
+                if (!/^https:\/\/([a-z0-9-]+\.)*bilibili\.com$/i.test(event.origin || '')) return;
+                var data = event.data;
+                if (!data || data.__kbImport !== true || !data.importData) return;
+                if (!this.isDeveloper()) return;
+
+                var decoded = data.importData;
+                var type = decoded.type || 'video';
+                var items = this.crawler.normalizeImportedItems(decoded.items || decoded, type);
+                if (!items.length) return;
+
+                sessionStorage.setItem('pendingKbImport', JSON.stringify({ type: type, items: items }));
+                console.log('[FloatCrawler] 收到 B 站页面推送的导入数据:', items.length, '条');
+                this.loadPendingImport();
+            } catch (e) {
+                console.warn('[FloatCrawler] 处理导入消息失败:', e);
+            }
+        });
     }
 
     isDeveloper() {
