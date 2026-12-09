@@ -56,6 +56,10 @@ class ContentInfo {
         if (string.startsWith('data:')) {
             return string.includes(',');
         }
+        // 支持站内相对路径（云同步后封面存为 covers/xxx.webp）
+        if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(string) && !string.startsWith('//')) {
+            return !/\s/.test(string);
+        }
         try {
             new URL(string);
             return true;

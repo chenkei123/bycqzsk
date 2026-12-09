@@ -689,6 +689,72 @@ class BilibiliCrawler {
         return allArticles;
     }
 
+    /**
+     * 视频详情 API 回填：为 tags 为空的视频补全 tags/desc（提升自动扫描与搜索质量）
+     * 接口：x/web-interface/view/detail（含 Tags 列表）
+     * 限频 400ms/条、单条失败跳过、限量处理，绝不阻塞爬虫主流程
+     * @param {number} maxCount 本次最多处理条数
+     * @returns {Promise<{processed:number, tagged:number, described:number, failed:number}>}
+     */
+    async backfillVideoDetails(maxCount) {
+        const result = { processed: 0, tagged: 0, described: 0, failed: 0 };
+        if (typeof videoDB === 'undefined' || !videoDB) return result;
+
+        let allItems;
+        try {
+            allItems = await videoDB.getAllVideos();
+        } catch (e) {
+            console.warn('[详情回填] 读取数据库失败:', e);
+            return result;
+        }
+
+        const targets = allItems.filter(item =>
+            item && item.type === 'video' &&
+            (!Array.isArray(item.tags) || item.tags.length === 0) &&
+            /BV[\w]+/.test(String(item.url || ''))
+        );
+        const limited = targets.slice(0, Math.max(1, maxCount || 50));
+        console.log(`[详情回填] 待处理 ${limited.length} 条（共缺关键词视频 ${targets.length} 条）`);
+
+        for (const item of limited) {
+            const bvid = (String(item.url).match(/BV[\w]+/) || [])[0];
+            if (!bvid) continue;
+            try {
+                const data = await this.fetchJson('https://api.bilibili.com/x/web-interface/view/detail?bvid=' + bvid, 10000);
+                if (data && data.code === 0 && data.data) {
+                    const updates = {};
+                    const tags = Array.isArray(data.data.Tags)
+                        ? data.data.Tags.map(t => String((t && t.tag_name) || '').trim()).filter(Boolean).slice(0, 15)
+                        : [];
+                    if (tags.length > 0) updates.tags = tags;
+                    if ((!item.desc || item.desc === item.title) && data.data.desc) {
+                        updates.desc = String(data.data.desc).slice(0, 500);
+                        result.described++;
+                    }
+                    if (Object.keys(updates).length > 0) {
+                        await videoDB.updateVideo(item.id, updates);
+                        result.tagged++;
+                        console.log('[详情回填] 已补充:', item.title, '(' + tags.length + ' 个关键词)');
+                    }
+                } else {
+                    result.failed++;
+                    console.warn('[详情回填] 接口返回异常（可能被风控）:', (data && data.code) || 'unknown');
+                }
+            } catch (e) {
+                result.failed++;
+                console.warn('[详情回填] 单条失败，跳过:', item.title, e.message);
+            }
+            result.processed++;
+            await new Promise(resolve => setTimeout(resolve, 400));
+        }
+
+        if (this.coreService && this.coreService.updateSearchIndex) {
+            try { await this.coreService.updateSearchIndex(); } catch (e) { /* 忽略 */ }
+        }
+        console.log(`[详情回填] 完成：处理 ${result.processed}，补充 ${result.tagged}，失败 ${result.failed}`);
+        return result;
+    }
+
     async addVideo(video) {
         if (this.coreService) {
             await this.coreService.addVideo({

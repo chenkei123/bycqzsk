@@ -35,7 +35,8 @@
         remoteAt: 'kbSyncRemoteUpdatedAt',
         publishedAt: 'kbSyncPublishedAt',
         lastSource: 'kbSyncLastSource',
-        fingerprint: 'kbSyncPublishedFingerprint'
+        fingerprint: 'kbSyncPublishedFingerprint',
+        lastError: 'kbSyncLastError'
     };
 
     var PERSONAL_KEYS = ['userTags']; // 不同设备各自保留的字段
@@ -84,14 +85,29 @@
         var t = Date.now();
         var list = [
             {
-                id: 'pages',
-                label: 'GitHub Pages',
-                url: 'https://' + cfg.owner + '.github.io/' + cfg.name + '/' + cfg.path + '?t=' + t
+                id: 'gcore',
+                label: 'gCore jsDelivr 镜像',
+                url: 'https://gcore.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path + '?t=' + t
+            },
+            {
+                id: 'fastly',
+                label: 'Fastly jsDelivr 镜像',
+                url: 'https://fastly.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path + '?t=' + t
+            },
+            {
+                id: 'testingcf',
+                label: 'CloudFlare jsDelivr 镜像',
+                url: 'https://testingcf.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path + '?t=' + t
             },
             {
                 id: 'jsdelivr',
                 label: 'jsDelivr CDN',
                 url: 'https://cdn.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + cfg.path + '?t=' + t
+            },
+            {
+                id: 'pages',
+                label: 'GitHub Pages',
+                url: 'https://' + cfg.owner + '.github.io/' + cfg.name + '/' + cfg.path + '?t=' + t
             },
             {
                 id: 'raw',
@@ -113,28 +129,43 @@
         return list;
     }
 
-    function fetchWithTimeout(url, timeout) {
+    function fetchWithTimeout(url, timeout, externalController) {
         return new Promise(function (resolve, reject) {
             var timer = null;
-            var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-            if (controller) {
-                timer = setTimeout(function () { controller.abort(); }, timeout);
+            var settled = false;
+            var controller = externalController ||
+                (typeof AbortController !== 'undefined' ? new AbortController() : null);
+
+            function finish(fn, value) {
+                if (settled) return;
+                settled = true;
+                if (timer) clearTimeout(timer);
+                fn(value);
             }
+
+            // 注意：定时器必须覆盖到 body 下载完成，不能一收到响应头就清除。
+            // 否则大文件慢速下载时「超时」形同虚设（旧版 11MB data.json 卡死的主因之一）。
+            if (controller) {
+                timer = setTimeout(function () {
+                    try { controller.abort(); } catch (e) {}
+                    finish(reject, new Error('请求超时（' + Math.round(timeout / 1000) + 's，含下载）'));
+                }, timeout);
+            }
+
             var opts = { cache: 'no-store' };
             if (controller) opts.signal = controller.signal;
+
             fetch(url, opts).then(function (res) {
-                if (timer) clearTimeout(timer);
                 if (!res.ok) {
-                    reject(new Error('HTTP ' + res.status));
-                    return;
+                    finish(reject, new Error('HTTP ' + res.status));
+                    return null;
                 }
                 return res.text();
             }).then(function (text) {
-                if (timer) clearTimeout(timer);
-                resolve(text);
+                if (text === null || text === undefined) return;
+                finish(resolve, text);
             }).catch(function (err) {
-                if (timer) clearTimeout(timer);
-                reject(err);
+                finish(reject, err);
             });
         });
     }
@@ -165,22 +196,67 @@
             }
         }
 
-        for (var i = 0; i < sources.length; i++) {
-            var src = sources[i];
-            try {
-                var text = await fetchWithTimeout(src.url, opts.timeout || 8000);
+        // 并行竞速：所有源同时发起，谁先成功用谁（实测部分源被网络阻断、部分源极慢，
+        // 串行逐源尝试会让最坏情况变成超时时间 × 源数）
+        // 注意：一旦某个源成功，必须 abort 其余请求，否则会白下好几份全量数据
+        var controllers = [];
+        var attempts = sources.map(function (src) {
+            var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            if (ctrl) controllers.push(ctrl);
+            return fetchWithTimeout(src.url, opts.timeout || 45000, ctrl).then(function (text) {
                 var payload = parsePayload(text);
                 lsSet(LS.lastSource, src.id);
                 log('拉取成功：' + src.label);
                 return { payload: payload, source: src };
-            } catch (e) {
-                warn('源不可用：' + src.label + ' → ' + e.message);
-                errors.push(src.id + ': ' + e.message);
-            }
+            }).catch(function (e) {
+                var msg = src.id + ': ' + (e && e.message ? e.message : String(e));
+                errors.push(msg);
+                warn('源不可用：' + src.label + ' → ' + msg);
+                throw e;
+            });
+        });
+        try {
+            var winner = await Promise.any(attempts);
+            // 胜出后立即掐断其他仍在下载的请求，避免多份全量流量
+            controllers.forEach(function (c) { try { c.abort(); } catch (e) {} });
+            return winner;
+        } catch (e) {
+            var err = new Error('所有数据源均不可用（' + errors.join('；') + '）');
+            err.errors = errors;
+            throw err;
         }
-        var err = new Error('所有数据源均不可用（' + errors.join('；') + '）');
-        err.errors = errors;
-        throw err;
+    }
+
+    /**
+     * 轻量版本探针：只拉取 version.json（几百字节，随发布一同更新），
+     * 用于在不下载全量 data.json 的情况下判断线上是否有更新。
+     * 探针不可用（未发布过/被阻断）时返回 null，由调用方回退到全量拉取。
+     */
+    async function probeRemoteVersion(cfg, opts) {
+        cfg = cfg || getConfig();
+        opts = opts || {};
+        var versionPath = String(cfg.path || 'data.json').replace(/[^/]+$/, 'version.json');
+        if (versionPath === String(cfg.path)) return null;   // 无法推导同级路径时不使用探针
+        var t = Date.now();
+        var sources = [
+            'https://gcore.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + versionPath + '?t=' + t,
+            'https://fastly.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + versionPath + '?t=' + t,
+            'https://testingcf.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + versionPath + '?t=' + t,
+            'https://cdn.jsdelivr.net/gh/' + cfg.repo + '@' + cfg.branch + '/' + versionPath + '?t=' + t,
+            'https://' + cfg.owner + '.github.io/' + cfg.name + '/' + versionPath + '?t=' + t
+        ];
+        var attempts = sources.map(function (url) {
+            return fetchWithTimeout(url, opts.timeout || 8000).then(function (text) {
+                var data = JSON.parse(text);
+                if (!data || !Number(data.updatedAt)) throw new Error('探针内容无效');
+                return { updatedAt: Number(data.updatedAt) };
+            });
+        });
+        try {
+            return await Promise.any(attempts);
+        } catch (e) {
+            return null;
+        }
     }
 
     async function fetchRemoteViaApi(cfg) {
@@ -244,6 +320,16 @@
         } catch (e) { warn('读取分类数据失败', e); }
         if (!Array.isArray(categories)) categories = [];
 
+        // 管理员设置（B站爬取的接口地址等）：不同步的话换设备就「爬取不了」，
+        // 用户会以为功能坏了。这些是管理员配置，游客端只读，覆盖是安全的。
+        var settings = {};
+        try {
+            var vApi = localStorage.getItem('videoApiUrl');
+            var aApi = localStorage.getItem('articleApiUrl');
+            if (vApi) settings.videoApiUrl = vApi;
+            if (aApi) settings.articleApiUrl = aApi;
+        } catch (e) { warn('读取接口设置失败', e); }
+
         // 去掉个人数据（userTags）后再上传
         var items = videos.map(function (v) {
             var o = (typeof v.toObject === 'function') ? v.toObject() : Object.assign({}, v);
@@ -251,7 +337,7 @@
             return o;
         });
 
-        return { videos: items, relationsEdges: edges, graph: graph, categories: categories };
+        return { videos: items, relationsEdges: edges, graph: graph, categories: categories, settings: settings };
     }
 
     async function buildPayload() {
@@ -268,7 +354,8 @@
             videos: local.videos,
             relationsEdges: local.relationsEdges || [],
             graph: local.graph || {},
-            categories: local.categories || []
+            categories: local.categories || [],
+            settings: local.settings || {}
         };
         return payload;
     }
@@ -281,6 +368,7 @@
         });
         sb.push('#edges=' + (local.relationsEdges || []).length);
         sb.push('#cats=' + JSON.stringify(local.categories || []));
+        sb.push('#set=' + JSON.stringify(local.settings || {}));
         Object.keys(local.graph || {}).sort().forEach(function (k) {
             sb.push('#g=' + k + ':' + JSON.stringify(local.graph[k]).length);
         });
@@ -354,6 +442,18 @@
             } catch (e) { warn('写入分类数据失败', e); }
         }
 
+        // 管理员设置（B站接口地址）：非空才覆盖，避免把本机已配好的值清掉
+        var settings = (payload && payload.settings) || null;
+        if (settings) {
+            try {
+                if (settings.videoApiUrl) localStorage.setItem('videoApiUrl', settings.videoApiUrl);
+                if (settings.articleApiUrl) localStorage.setItem('articleApiUrl', settings.articleApiUrl);
+                if (typeof uiManager !== 'undefined' && uiManager && typeof uiManager.loadApiSettings === 'function') {
+                    uiManager.loadApiSettings();
+                }
+            } catch (e) { warn('写入接口设置失败', e); }
+        }
+
         var updatedAt = Number(payload && payload.updatedAt) || Date.now();
         lsSet(LS.appliedAt, updatedAt);
         lsSet(LS.remoteAt, updatedAt);
@@ -381,22 +481,23 @@
                 result.skipped = true; result.reason = 'offline';
                 return result;
             }
-            var cfg = getConfig();
-            var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 8000 });
-            result.payload = fetched.payload;
-            result.source = fetched.source;
-
-            var remoteAt = Number(fetched.payload.updatedAt) || 0;
-            var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
-            lsSet(LS.remoteAt, remoteAt);
 
             await ensureDB();
+            var cfg = getConfig();
+            var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
             var localRaw = (await videoDB.getAllRawVideos()) || [];
             var localCount = localRaw.filter(function (v) { return v && !v._isSystem; }).length;
 
-            if (remoteAt && remoteAt === appliedAt && localCount > 0) {
-                result.skipped = true; result.reason = 'up-to-date';
-                return result;
+            // 轻量探针：只拉几百字节的 version.json。线上版本与本地一致 → 直接跳过，
+            // 不必下载全量 data.json（实测大库全量文件数 MB，慢链路下要 30 秒以上）
+            var probe = await probeRemoteVersion(cfg, { timeout: opts.probeTimeout || 8000 });
+            if (probe && probe.updatedAt) {
+                lsSet(LS.remoteAt, probe.updatedAt);
+                if (probe.updatedAt === appliedAt && localCount > 0) {
+                    lsSet(LS.lastError, '');   // 探针确认一致：清除历史失败标记
+                    result.skipped = true; result.reason = 'up-to-date';
+                    return result;
+                }
             }
 
             // 管理员保护：本地有未发布的改动时，绝不用线上数据覆盖本地，避免未发布内容丢失
@@ -411,6 +512,12 @@
                 }
             }
 
+            // 全量拉取：并行竞速所有数据源（探针缺失或显示有更新时才走到这里）
+            var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 45000 });
+            result.payload = fetched.payload;
+            result.source = fetched.source;
+            lsSet(LS.remoteAt, Number(fetched.payload.updatedAt) || 0);
+
             var applied = await applyPayload(fetched.payload, { allowEmpty: localCount === 0 });
             result.applied = true;
             result.stats = applied;
@@ -419,8 +526,132 @@
             result.error = e;
             result.reason = e && e.message ? e.message : String(e);
             warn('自动同步未成功：' + result.reason);
+            // 记录最近一次同步失败原因，供云同步面板展示（成功/跳过时清除）
+            lsSet(LS.lastError, String(result.reason).slice(0, 300));
             return result;
         }
+        lsSet(LS.lastError, '');
+        return result;
+    }
+
+    // ---------- 封面外置（发布时把 base64 封面压成独立文件） ----------
+
+    /**
+     * 把 base64 封面压到指定宽度（默认 400px）的 WebP。
+     * 压缩后反而更大时保留原图，保证不劣化。
+     */
+    function compressCover(dataUrl, maxWidth, quality) {
+        return new Promise(function (resolve) {
+            try {
+                var img = new Image();
+                img.onload = function () {
+                    try {
+                        var scale = Math.min(1, maxWidth / img.naturalWidth);
+                        var w = Math.max(1, Math.round(img.naturalWidth * scale));
+                        var h = Math.max(1, Math.round(img.naturalHeight * scale));
+                        var cv = document.createElement('canvas');
+                        cv.width = w;
+                        cv.height = h;
+                        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+                        var out = cv.toDataURL('image/webp', quality);
+                        var newB64 = (out.split(',')[1] || '');
+                        var origB64 = (dataUrl.split(',')[1] || '');
+                        var mime = (dataUrl.match(/^data:([^;]+)/) || [])[1] || 'image/webp';
+                        if (!newB64) { resolve(null); return; }
+                        if (newB64.length < origB64.length) {
+                            resolve({ base64: newB64, ext: 'webp' });
+                        } else {
+                            var ext = { 'image/webp': 'webp', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png' }[mime] || 'webp';
+                            resolve({ base64: origB64, ext: ext });
+                        }
+                    } catch (e) { resolve(null); }
+                };
+                img.onerror = function () { resolve(null); };
+                img.src = dataUrl;
+            } catch (e) { resolve(null); }
+        });
+    }
+
+    /**
+     * 扫描 payload 里的 base64 封面：压缩后转为 covers/<id>.webp，cover 字段改成相对路径。
+     * 压缩失败时保留原 base64（宁可文件大，也不丢图）。
+     */
+    async function externalizeCovers(payload) {
+        var files = [];
+        var mapping = [];
+        var changed = 0;
+        var kept = 0;
+        var videos = (payload && payload.videos) || [];
+        for (var i = 0; i < videos.length; i++) {
+            var v = videos[i];
+            var c = v && v.cover;
+            if (!c || typeof c !== 'string' || c.indexOf('data:') !== 0) continue;
+            var r = await compressCover(c, 400, 0.75);
+            if (!r) { kept++; continue; }
+            var id = String(v.id || ('item_' + i)).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80);
+            var path = 'covers/' + id + '.' + r.ext;
+            files.push({ path: path, base64: r.base64 });
+            v.cover = path;
+            mapping.push({ id: v.id, cover: path });
+            changed++;
+        }
+        return { files: files, changed: changed, kept: kept, mapping: mapping };
+    }
+
+    // ---------- GitHub Git Data API（多文件一次提交） ----------
+
+    async function ghApi(cfg, path, opts) {
+        opts = opts || {};
+        var headers = {
+            'Authorization': 'Bearer ' + cfg.token,
+            'Accept': 'application/vnd.github+json'
+        };
+        if (opts.body) headers['Content-Type'] = 'application/json';
+        var res = await fetch('https://api.github.com/repos/' + cfg.repo + path, {
+            method: opts.method || 'GET',
+            headers: headers,
+            body: opts.body ? JSON.stringify(opts.body) : undefined,
+            cache: 'no-store'
+        });
+        if (!res.ok) {
+            var detail = '';
+            try { var j = await res.json(); detail = (j && j.message) ? j.message : ''; } catch (e) {}
+            throw new Error('GitHub API ' + res.status + (detail ? ' - ' + detail : ''));
+        }
+        return res.json();
+    }
+
+    /**
+     * 用 Git Data API 把多个文件合成一条 commit（避免几百次单独提交）
+     */
+    async function commitFiles(cfg, files, message) {
+        var ref = await ghApi(cfg, '/git/ref/heads/' + encodeURIComponent(cfg.branch));
+        var baseCommit = ref.object.sha;
+        var commit = await ghApi(cfg, '/git/commits/' + baseCommit);
+        var baseTree = commit.tree.sha;
+
+        var tree = [];
+        for (var i = 0; i < files.length; i++) {
+            var blob = await ghApi(cfg, '/git/blobs', {
+                method: 'POST',
+                body: { content: files[i].base64, encoding: 'base64' }
+            });
+            tree.push({ path: files[i].path, mode: '100644', type: 'blob', sha: blob.sha });
+        }
+
+        var newTree = await ghApi(cfg, '/git/trees', {
+            method: 'POST',
+            body: { base_tree: baseTree, tree: tree }
+        });
+        var newCommit = await ghApi(cfg, '/git/commits', {
+            method: 'POST',
+            body: { message: message, tree: newTree.sha, parents: [baseCommit] }
+        });
+        await ghApi(cfg, '/git/refs/heads/' + encodeURIComponent(cfg.branch), {
+            method: 'PATCH',
+            body: { sha: newCommit.sha, force: false }
+        });
+        return newCommit.sha;
     }
 
     // ---------- 发布 ----------
@@ -432,8 +663,15 @@
 
         if (!opts.skipRemoteCheck) {
             try {
-                var fetched = await fetchRemote(cfg, { timeout: 8000 });
-                var remoteAt = Number(fetched.payload.updatedAt) || 0;
+                // 先用轻量探针判断；探针不可用时回退全量拉取
+                var remoteAt = 0;
+                var probe = await probeRemoteVersion(cfg, { timeout: 8000 });
+                if (probe && probe.updatedAt) {
+                    remoteAt = probe.updatedAt;
+                } else {
+                    var fetched = await fetchRemote(cfg, { timeout: 45000 });
+                    remoteAt = Number(fetched.payload.updatedAt) || 0;
+                }
                 var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
                 // 线上比本地已知版本新，且本地还没同步过这份新数据 → 警告
                 if (remoteAt && remoteAt > appliedAt && !opts.force) {
@@ -449,6 +687,15 @@
         }
 
         var payload = await buildPayload();
+
+        // 新增内容里的 base64 封面先压成独立文件（covers/<id>.webp），
+        // 否则每加一条内容 data.json 就会再膨胀几十 KB，迟早重新变成 10MB 级
+        var coverRes = await externalizeCovers(payload);
+        if (coverRes.changed) {
+            log('已把 ' + coverRes.changed + ' 张内嵌封面压缩为独立文件' +
+                (coverRes.kept ? '（' + coverRes.kept + ' 张压缩失败，已保留原样）' : ''));
+        }
+
         var json = JSON.stringify(payload);
 
         // 体积保护：GitHub 单文件上限 100MB，超过 25MB 时自动剔除 base64 封面
@@ -488,8 +735,21 @@
         var now = new Date();
         var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
         var stamp = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) + ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+        var message = 'chore(data): 更新知识库数据 ' + payload.videos.length + ' 条 @ ' + stamp;
+        var versionPath = String(cfg.path || 'data.json').replace(/[^/]+$/, 'version.json');
+        var versionJson = JSON.stringify({ updatedAt: payload.updatedAt, count: payload.videos.length });
+
+        if (coverRes.files.length > 0 && versionPath !== String(cfg.path)) {
+            // 有新增封面：封面 + data.json + version.json 合成一条 commit（避免几百次单独提交）
+            var batchFiles = coverRes.files.concat([
+                { path: cfg.path, base64: encodeBase64Utf8(json) },
+                { path: versionPath, base64: encodeBase64Utf8(versionJson) }
+            ]);
+            var commitSha = await commitFiles(cfg, batchFiles, message);
+            log('已提交 ' + batchFiles.length + ' 个文件（1 条 commit）：' + String(commitSha).slice(0, 8));
+        } else {
         var body = {
-            message: 'chore(data): 更新知识库数据 ' + payload.videos.length + ' 条 @ ' + stamp,
+            message: message,
             content: encodeBase64Utf8(json),
             branch: cfg.branch
         };
@@ -509,6 +769,57 @@
             var detail = '';
             try { var j = await res.json(); detail = (j && j.message) ? j.message : ''; } catch (e) {}
             throw new Error('提交失败：HTTP ' + res.status + (detail ? ' - ' + detail : ''));
+        }
+
+        // 同步发布轻量版本探针 version.json（几百字节）：
+        // 其他设备启动时先探测它即可判断是否有更新，无需下载全量 data.json
+        try {
+            var versionPath = String(cfg.path || 'data.json').replace(/[^/]+$/, 'version.json');
+            if (versionPath !== String(cfg.path)) {
+                var vApi = 'https://api.github.com/repos/' + cfg.repo + '/contents/' + versionPath;
+                var vSha = null;
+                try {
+                    var vMetaRes = await fetch(vApi + '?ref=' + encodeURIComponent(cfg.branch), {
+                        headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json' },
+                        cache: 'no-store'
+                    });
+                    if (vMetaRes.ok) {
+                        var vMeta = await vMetaRes.json();
+                        vSha = vMeta && vMeta.sha ? vMeta.sha : null;
+                    }
+                } catch (e) { /* 文件可能不存在 */ }
+                var vBody = {
+                    message: 'chore(data): 更新版本探针 @ ' + stamp,
+                    content: encodeBase64Utf8(JSON.stringify({ updatedAt: payload.updatedAt, count: payload.videos.length })),
+                    branch: cfg.branch
+                };
+                if (vSha) vBody.sha = vSha;
+                await fetch(vApi, {
+                    method: 'PUT',
+                    headers: {
+                        'Authorization': 'Bearer ' + cfg.token,
+                        'Accept': 'application/vnd.github+json',
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(vBody)
+                });
+            }
+        } catch (e) {
+            warn('version.json 写入失败（不影响数据发布，探针将退回全量拉取）: ' + e.message);
+        }
+        }
+
+        // 把外置后的封面路径写回本地库，避免下次发布重复压缩、重复上传同一批封面
+        if (coverRes.mapping && coverRes.mapping.length) {
+            try {
+                for (var mi = 0; mi < coverRes.mapping.length; mi++) {
+                    await videoDB.updateVideo(coverRes.mapping[mi].id, { cover: coverRes.mapping[mi].cover });
+                }
+                if (typeof coreService !== 'undefined' && coreService) {
+                    await coreService.refreshVideoCache();
+                }
+                log('已把 ' + coverRes.mapping.length + ' 条封面路径写回本地库');
+            } catch (e) { warn('回写封面路径失败（不影响已发布数据）: ' + e.message); }
         }
 
         lsSet(LS.publishedAt, payload.updatedAt);
@@ -531,6 +842,7 @@
             categories: payload.categories.length,
             sizeKB: Math.round(sizeBytes / 1024),
             strippedCovers: strippedCovers,
+            covers: coverRes.changed,
             purged: purged
         };
     }
@@ -538,7 +850,7 @@
     async function pullFromRemote(opts) {
         opts = opts || {};
         var cfg = getConfig();
-        var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 10000 });
+        var fetched = await fetchRemote(cfg, { timeout: opts.timeout || 45000 });
         var stats = await applyPayload(fetched.payload, { allowEmpty: !!opts.allowEmpty });
         return { stats: stats, source: fetched.source };
     }
@@ -559,7 +871,9 @@
             remoteUpdatedAt: Number(lsGet(LS.remoteAt, '0')) || 0,
             appliedUpdatedAt: Number(lsGet(LS.appliedAt, '0')) || 0,
             publishedAt: Number(lsGet(LS.publishedAt, '0')) || 0,
-            hasUnpublished: publishedFp ? (publishedFp !== fp) : (videos.length > 0)
+            hasUnpublished: publishedFp ? (publishedFp !== fp) : (videos.length > 0),
+            lastError: lsGet(LS.lastError, '') || '',
+            lastSource: lsGet(LS.lastSource, '') || ''
         };
     }
 
@@ -676,8 +990,10 @@
                     '本地内容：<b>' + st.localCount + '</b> 条（<b>' + st.categoryCount + '</b> 个分类）',
                     '线上版本时间：<b>' + formatTime(st.remoteUpdatedAt) + '</b>',
                     '上次发布时间：<b>' + formatTime(st.publishedAt) + '</b>',
-                    '本地改动：<b>' + (st.hasUnpublished ? '有未发布的改动' : '已与线上一致') + '</b>'
-                ].join('<br>');
+                    '本地改动：<b>' + (st.hasUnpublished ? '有未发布的改动' : '已与线上一致') + '</b>',
+                    (st.lastError ? '<span style="color:#e74c3c;">最近同步失败：' + st.lastError + '</span>' : ''),
+                    (st.lastSource ? '最近成功来源：' + st.lastSource : '')
+                ].filter(Boolean).join('<br>');
             } catch (e) {
                 statusBox.textContent = '读取状态失败：' + e.message;
             }
@@ -715,10 +1031,22 @@
             setBusy(true);
             writeLog('正在检测线上数据…');
             try {
-                var fetched = await fetchRemote(readForm(), { timeout: 10000 });
-                var remoteAt = Number(fetched.payload.updatedAt) || 0;
+                var remoteAt = 0;
+                var sourceLabel = '';
+                var videoCount = null;
+                var probe = await probeRemoteVersion(readForm(), { timeout: 8000 });
+                if (probe && probe.updatedAt) {
+                    remoteAt = probe.updatedAt;
+                    sourceLabel = '轻量探针';
+                } else {
+                    var fetched = await fetchRemote(readForm(), { timeout: 45000 });
+                    remoteAt = Number(fetched.payload.updatedAt) || 0;
+                    sourceLabel = fetched.source.label;
+                    videoCount = (fetched.payload.videos || []).length;
+                }
                 var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
-                writeLog('线上版本：' + formatTime(remoteAt) + '（' + ((fetched.payload.videos || []).length) + ' 条），来源：' + fetched.source.label);
+                writeLog('线上版本：' + formatTime(remoteAt) +
+                    (videoCount !== null ? ('（' + videoCount + ' 条）') : '') + '，来源：' + sourceLabel);
                 writeLog('本地已应用版本：' + formatTime(appliedAt));
                 writeLog(remoteAt > appliedAt ? '线上比本地新，刷新页面即可自动同步' : '本地已是最新');
                 refreshStatus();
@@ -804,7 +1132,18 @@
         injectAdminButton();
         if (opts.autoSync === false) return null;
 
-        var result = await syncOnStartup({ timeout: opts.timeout || 8000 });
+        // 本地空库（新设备 / 新浏览器）先给提示，避免用户以为网站坏了
+        var localCount = 0;
+        try {
+            await ensureDB();
+            var localAll = await videoDB.getAllVideos();
+            localCount = localAll.length;
+        } catch (e) {}
+        if (localCount === 0) {
+            toast('正在从线上同步内容，首次打开需要几秒…', 'info', 15000);
+        }
+
+        var result = await syncOnStartup({ timeout: opts.timeout || 45000 });
 
         if (result.applied && result.stats) {
             var msg = '已同步线上内容：' + result.stats.videos + ' 条（更新于 ' + formatTime(result.stats.updatedAt) + '）';
@@ -821,8 +1160,11 @@
         } else if (result.reason === 'local-unpublished') {
             toast('本地有未发布的改动，已跳过自动同步。请到「云同步」发布后再拉取线上数据。', 'info', 6000);
         } else if (result.error && !result.skipped) {
-            // 拉取失败时静默处理，不影响离线使用
+            // 拉取失败时静默处理，不影响离线使用；但空库用户必须知道为什么没内容
             log('本次未同步：' + result.reason);
+            if (localCount === 0) {
+                toast('从线上同步内容失败：' + result.reason + '\n可稍后刷新页面重试。', 'error', 8000);
+            }
         }
         return result;
     }
@@ -831,7 +1173,7 @@
      * 子页面（生长线 / 关系图谱）用的轻量版：有更新就应用并重载一次
      */
     async function initLite() {
-        var result = await syncOnStartup({ timeout: 8000 });
+        var result = await syncOnStartup({ timeout: 45000 });
         if (result.applied && result.stats) {
             var flag = 'kbSyncReloadedAt';
             var last = lsGet(flag, '0');

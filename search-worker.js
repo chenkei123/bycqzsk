@@ -12,7 +12,7 @@ class SearchWorker {
             resolution: 5,
             depth: 2,
             threshold: 1,
-            encode: 'advanced',
+
             document: {
                 id: "id",
                 index: [

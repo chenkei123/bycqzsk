@@ -355,6 +355,42 @@ class UIManager {
         }
     }
 
+    /**
+     * 视频详情 API 回填：为缺关键词的视频补 tags/desc（提升自动扫描与搜索质量）
+     * 每次最多处理 50 条，单条失败跳过，不阻塞页面
+     */
+    async backfillVideoDetails() {
+        if (!this.isDeveloper) {
+            this.showError('您没有权限执行此操作');
+            return;
+        }
+        const crawler = this.getBilibiliCrawler();
+        if (!crawler || typeof crawler.backfillVideoDetails !== 'function') {
+            this.showError('爬虫未就绪，请稍后重试');
+            return;
+        }
+        if (!confirm('将通过 B 站视频详情 API 为缺少关键词的视频补充 tags/描述。\n每次最多处理 50 条（限频 400ms/条），可能受 B 站风控影响。是否继续？')) {
+            return;
+        }
+        this.showLoading('正在补充视频关键词（可能需要一些时间）...');
+        try {
+            const result = await crawler.backfillVideoDetails(50);
+            if (result.processed === 0) {
+                this.showSuccess('没有需要补充的视频（所有视频已有关键词或链接无效）');
+            } else if (result.tagged > 0) {
+                this.showSuccess(`回填完成：处理 ${result.processed} 条，成功补充 ${result.tagged} 条（含描述 ${result.described} 条），失败 ${result.failed} 条`);
+                await this.renderCurrentView();
+            } else {
+                this.showError(`回填完成：处理 ${result.processed} 条，全部失败（可能被 B 站风控拦截，请稍后重试）`);
+            }
+        } catch (error) {
+            console.error('视频关键词回填失败:', error);
+            this.showError('视频关键词回填失败，请检查控制台');
+        } finally {
+            this.hideLoading();
+        }
+    }
+
     initElements() {
         this.elements = {
             modeSwitcher: document.querySelector('.mode-switcher'),
@@ -395,6 +431,7 @@ class UIManager {
             videoApiUrl: document.getElementById('video-api-url'),
             articleApiUrl: document.getElementById('article-api-url'),
             saveApiBtn: document.getElementById('save-api-btn'),
+        backfillDetailsBtn: document.getElementById('backfill-details-btn'),
             refreshApiBtn: document.getElementById('refresh-api-btn'),
             
             loadingIndicator: document.getElementById('loading-indicator'),
@@ -443,6 +480,10 @@ class UIManager {
             batchTagsInput: document.getElementById('batch-tags-input'),
             batchTagsSelectedCount: document.getElementById('batch-tags-selected-count'),
             batchTagsClearBtn: document.getElementById('batch-tags-clear-btn'),
+        batchTagRules: document.getElementById('batch-tag-rules'),
+        batchTagRulesPreview: document.getElementById('batch-tag-rules-preview'),
+        batchTagRulesApply: document.getElementById('batch-tag-rules-apply'),
+        batchTagRulesInfo: document.getElementById('batch-tag-rules-info'),
 
             // 关键词双系统开关 + 标签云分页/排序
             kwModeToggle: document.getElementById('kw-mode-toggle'),
@@ -549,37 +590,16 @@ class UIManager {
             });
         }
 
-        // 批量添加关键词
+        // 批量添加关键词：D2 面板级懒加载（首次点击时才加载模块并绑定弹窗事件）
         if (this.elements.batchAddTagsBtn) {
-            this.elements.batchAddTagsBtn.addEventListener('click', () => {
-                this.showBatchTagsModal();
-            });
-        }
-        if (this.elements.closeBatchTagsModal) {
-            this.elements.closeBatchTagsModal.addEventListener('click', () => {
-                this.hideBatchTagsModal();
-            });
-        }
-        if (this.elements.cancelBatchTags) {
-            this.elements.cancelBatchTags.addEventListener('click', () => {
-                this.hideBatchTagsModal();
-            });
-        }
-        if (this.elements.confirmBatchTags) {
-            this.elements.confirmBatchTags.addEventListener('click', () => {
-                this.confirmBatchAddTags();
-            });
-        }
-        if (this.elements.batchTagsClearBtn) {
-            this.elements.batchTagsClearBtn.addEventListener('click', () => {
-                this.batchTagsSelectedIds.clear();
-                this.renderBatchTagsList();
-                this.updateBatchTagsSelectedCount();
-            });
-        }
-        if (this.elements.batchTagsSearch) {
-            this.elements.batchTagsSearch.addEventListener('input', () => {
-                this.renderBatchTagsList();
+            this.elements.batchAddTagsBtn.addEventListener('click', async () => {
+                try {
+                    await this._ensureBatchTagsModule();
+                    this.showBatchTagsModal();
+                } catch (e) {
+                    console.error(e);
+                    this.showError('批量关键词模块加载失败，请刷新重试');
+                }
             });
         }
 
@@ -645,6 +665,13 @@ class UIManager {
         if (this.elements.refreshApiBtn) {
             this.elements.refreshApiBtn.addEventListener('click', () => {
                 this.refreshApiCrawl();
+            });
+        }
+
+        // 补充视频关键词（API 回填）按钮事件
+        if (this.elements.backfillDetailsBtn) {
+            this.elements.backfillDetailsBtn.addEventListener('click', () => {
+                this.backfillVideoDetails();
             });
         }
 
@@ -819,11 +846,11 @@ class UIManager {
             } else if (coreService.currentQuery) {
                 videos = await this.performSearch(coreService.currentQuery);
             } else {
-                // 分页模式：统一获取全部内容，再在前端分页
-                videos = await videoDB.getAllVideos();
-                // 时间线模式按添加时间倒序排列
+                // 分页模式：优先走内存缓存（避免每次渲染全量读 IndexedDB），再在前端分页
+                videos = await coreService.getVideosCached();
+                // 时间线模式按添加时间倒序排列（slice 避免原地修改内存缓存）
                 if (coreService.currentMode === MODE.TIMELINE) {
-                    videos.sort(function(a, b) { return b.addDate - a.addDate; });
+                    videos = videos.slice().sort(function(a, b) { return b.addDate - a.addDate; });
                 }
             }
 
@@ -1196,7 +1223,7 @@ class UIManager {
             // 外部图片使用 no-referrer 避免跨域拦截，base64 不受影响
             var isExternalUrl = content.cover.match(/^https?:\/\//);
             var referrerAttr = isExternalUrl ? ' referrerpolicy="no-referrer"' : '';
-            coverHtml = '<div class="video-cover"><img src="' + content.cover + '" alt="' + this.escapeHtml(content.title) + '" loading="lazy"' + referrerAttr + ' onerror="this.parentElement.classList.add(\'no-cover\');this.parentElement.textContent=\'' + (content.type === 'article' ? '文章' : '无封面') + '\';this.remove();"></div>';
+            coverHtml = '<div class="video-cover"><img src="' + this.buildCoverSrc(content.cover) + '" alt="' + this.escapeHtml(content.title) + '" loading="lazy" onload="this.classList.add(\'img-loaded\')"' + referrerAttr + ' onerror="this.parentElement.classList.add(\'no-cover\');this.parentElement.textContent=\'' + (content.type === 'article' ? '文章' : '无封面') + '\';this.remove();"></div>';
         } else {
             coverHtml = '<div class="video-cover no-cover">' + (content.type === 'article' ? '文章' : '无封面') + '</div>';
         }
@@ -1647,6 +1674,28 @@ class UIManager {
         }
     }
 
+    // ==================== 批量添加关键词（D2 懒加载模块，本体在 ui-batch-tags.js） ====================
+
+    _ensureBatchTagsModule() {
+        if (this._batchTagsModuleReady) return Promise.resolve();
+        if (!this._batchTagsModulePromise) {
+            this._batchTagsModulePromise = new Promise((resolve, reject) => {
+                var s = document.createElement('script');
+                s.src = 'ui-batch-tags.js';
+                s.onload = () => {
+                    this._batchTagsModuleReady = true;
+                    if (typeof window.__bindBatchTagsModule === 'function') {
+                        window.__bindBatchTagsModule(this);
+                    }
+                    resolve();
+                };
+                s.onerror = () => reject(new Error('ui-batch-tags.js 加载失败'));
+                document.head.appendChild(s);
+            });
+        }
+        return this._batchTagsModulePromise;
+    }
+
     // ==================== 批量添加关键词 ====================
 
     async showBatchTagsModal() {
@@ -1741,6 +1790,132 @@ class UIManager {
 
             listEl.appendChild(item);
         });
+    }
+
+    // ==================== 规则式打标签 ====================
+
+    /**
+     * 解析规则文本：每行「标题包含词 => 标签1,标签2」
+     * 命中判断与 getAutoCategoryByTitle 一致：统一半角括号为全角并去除空白
+     */
+    _parseBatchTagRules(text) {
+        var rules = [];
+        var lines = String(text || '').split(/\n+/);
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i].trim();
+            if (!line || line.indexOf('=>') < 0) continue;
+            var parts = line.split('=>');
+            var needle = String(parts[0] || '').trim();
+            var tags = String(parts[1] || '').split(/[,，、\s]+/).map(function (t) { return t.trim(); }).filter(function (t) { return t; });
+            if (needle && tags.length > 0) {
+                rules.push({
+                    needle: needle,
+                    normalized: needle.replace(/\(/g, '（').replace(/\)/g, '）').replace(/\s+/g, ''),
+                    tags: tags
+                });
+            }
+        }
+        return rules;
+    }
+
+    _matchBatchTagRule(video, rule) {
+        var normalized = String(video.title || '')
+            .replace(/\(/g, '（').replace(/\)/g, '）').replace(/\s+/g, '');
+        return normalized.indexOf(rule.normalized) >= 0;
+    }
+
+    previewBatchTagRules() {
+        if (!this.elements.batchTagRulesInfo) return;
+        var rules = this._parseBatchTagRules(this.elements.batchTagRules?.value);
+        if (rules.length === 0) {
+            this.elements.batchTagRulesInfo.textContent = '没有可用规则（格式：标题包含词 => 标签1,标签2）';
+            return;
+        }
+        var allVideos = this._batchTagsAllVideos || [];
+        var hitTotal = 0;
+        var parts = [];
+        rules.forEach(function (rule) {
+            var hit = allVideos.filter(function (v) {
+                var normalized = String(v.title || '').replace(/\(/g, '（').replace(/\)/g, '）').replace(/\s+/g, '');
+                return normalized.indexOf(rule.normalized) >= 0;
+            }).length;
+            hitTotal += hit;
+            parts.push('「' + rule.needle + '」' + hit + ' 条');
+        });
+        this.elements.batchTagRulesInfo.textContent = parts.join('，') + '（共命中 ' + hitTotal + ' 条）';
+    }
+
+    async applyBatchTagRules() {
+        if (!this.isDeveloper) {
+            this.showError('您没有权限执行此操作');
+            return;
+        }
+        var rules = this._parseBatchTagRules(this.elements.batchTagRules?.value);
+        if (rules.length === 0) {
+            this.showError('没有可用规则（格式：标题包含词 => 标签1,标签2）');
+            return;
+        }
+        var allVideos = this._batchTagsAllVideos || [];
+        if (allVideos.length === 0) {
+            this.showError('暂无可处理的内容');
+            return;
+        }
+
+        this.showLoading('正在按规则打标签...');
+        var self = this;
+        var changedCount = 0;
+        var tagWrites = 0;
+
+        try {
+            for (var vi = 0; vi < allVideos.length; vi++) {
+                var video = allVideos[vi];
+                var addTags = [];
+                rules.forEach(function (rule) {
+                    if (self._matchBatchTagRule(video, rule)) {
+                        rule.tags.forEach(function (t) {
+                            if (addTags.indexOf(t) < 0) addTags.push(t);
+                        });
+                    }
+                });
+                if (addTags.length === 0) continue;
+
+                // 与现有「批量添加关键词」一致：管理员模式写 tags，否则写 userTags
+                var targetField = (self.keywordMode === 'admin' && self.isDeveloper) ? 'tags' : 'userTags';
+                var existing = Array.isArray(video[targetField]) ? video[targetField].slice() : [];
+                var merged = existing.slice();
+                for (var ti = 0; ti < addTags.length; ti++) {
+                    if (merged.indexOf(addTags[ti]) < 0) merged.push(addTags[ti]);
+                }
+                if (merged.length === existing.length) continue;   // 无新增，跳过
+
+                var updateData = {};
+                updateData[targetField] = merged;
+                try {
+                    await coreService.updateVideo(video.id, updateData);
+                    changedCount++;
+                    tagWrites += addTags.length;
+                } catch (e) {
+                    console.error('规则打标签失败:', video.title, e);
+                }
+            }
+
+            if (changedCount > 0) {
+                // 同步内存列表的标签，便于连续应用多条规则
+                try {
+                    var fresh = await videoDB.getAllVideos();
+                    this._batchTagsAllVideos = fresh;
+                    this.renderBatchTagsList();
+                } catch (e) { /* 忽略刷新失败 */ }
+                this.showSuccess('按规则为 ' + changedCount + ' 条内容新增了标签（共写入 ' + tagWrites + ' 个标签）');
+            } else {
+                this.showSuccess('规则已执行，没有内容需要新增标签');
+            }
+        } catch (error) {
+            console.error('规则式打标签失败:', error);
+            this.showError('规则式打标签失败，请重试');
+        } finally {
+            this.hideLoading();
+        }
     }
 
     async confirmBatchAddTags() {
@@ -2578,6 +2753,20 @@ class UIManager {
             .replace(/'/g, '&#039;');
     }
 
+    /**
+     * 封面地址处理：
+     * - B 站图床（hdslb / biliimg）支持 URL 后缀缩放，让 CDN 直接返回 400px 小图，省流量
+     * - 站内相对路径（covers/xxx.webp）原样使用
+     */
+    buildCoverSrc(cover) {
+        if (!cover) return '';
+        if (/^https?:\/\/([^/]*\.)?(hdslb\.com|biliimg\.com)\//i.test(cover)) {
+            var base = cover.split('@')[0];
+            return base + '@400w_225h_1c.webp';
+        }
+        return cover;
+    }
+
     loadCategories() {
         const saved = localStorage.getItem('videoCategories');
         this.categories = saved ? JSON.parse(saved) : [];
@@ -2607,11 +2796,74 @@ class UIManager {
         });
 
         this.saveCategories();
+        this._syncCategoriesToMeta();   // 双写：镜像到 IndexedDB（摆脱 localStorage 配额限制）
+        this._loadCategoriesFromMeta(); // 异步核对 IndexedDB 副本，必要时恢复较新数据
+    }
+
+    /**
+     * 分类数据双写（IndexedDB 副本）：写入失败静默，不影响 localStorage 主路径
+     * @param {number} [savedAt] 与 localStorage 侧一致的时间戳，保证两边可比较
+     */
+    _syncCategoriesToMeta(savedAt) {
+        if (typeof kbMetaDB === 'undefined' || !kbMetaDB) return;
+        try {
+            kbMetaDB.kvSet('videoCategories', {
+                savedAt: savedAt || Date.now(),
+                categories: JSON.parse(JSON.stringify(this.categories))
+            });
+        } catch (e) { /* 忽略 */ }
+    }
+
+    /**
+     * 从 IndexedDB 恢复较新的分类数据（localStorage 被清理后的恢复通道）
+     * 仅当 IndexedDB 副本比本地新时才采用，避免旧数据覆盖新数据
+     */
+    async _loadCategoriesFromMeta() {
+        if (typeof kbMetaDB === 'undefined' || !kbMetaDB) return;
+        try {
+            var record = await kbMetaDB.kvGet('videoCategories');
+            if (!record || !Array.isArray(record.categories)) return;
+            var localTs = 0;
+            try { localTs = parseInt(localStorage.getItem('videoCategoriesSavedAt') || '0', 10) || 0; } catch (e) {}
+            var metaTs = record.savedAt || 0;
+            if (metaTs <= localTs + 1000) {   // 1 秒容差：仅当副本明显更新时才采用
+                // IndexedDB 副本不比本地新：确保副本存在（首次迁移回填）后退出
+                this._syncCategoriesToMeta();
+                return;
+            }
+            // 采用 IndexedDB 较新副本
+            this.categories = record.categories;
+            // 固定分类兜底（与 loadCategories 相同的保障）
+            var fixedCategories = [
+                { name: '硬核战双', id: 'cat_fixed_hardcore' },
+                { name: '硬核战双（文字版）', id: 'cat_fixed_hardcore_text' },
+                { name: '潮声回响', id: 'cat_fixed_chaosheng' }
+            ];
+            fixedCategories.forEach(fc => {
+                var existing = this.categories.find(c => c.name === fc.name);
+                if (existing) {
+                    existing.id = fc.id;
+                    existing.isFixed = true;
+                } else {
+                    this.categories.push({ id: fc.id, name: fc.name, videoIds: [], created: Date.now(), isFixed: true });
+                }
+            });
+            console.log('[分类] 已从 IndexedDB 恢复较新的分类数据（' + this.categories.length + ' 个分类）');
+            this.saveCategories();
+            if (typeof this.renderCategories === 'function') {
+                this.renderCategories();
+            }
+        } catch (e) {
+            console.warn('[分类] 从 IndexedDB 恢复分类失败（不影响使用）:', e);
+        }
     }
 
     saveCategories() {
         try {
+            var savedAt = Date.now();
             localStorage.setItem('videoCategories', JSON.stringify(this.categories));
+            try { localStorage.setItem('videoCategoriesSavedAt', String(savedAt)); } catch (e) { /* 忽略 */ }
+            this._syncCategoriesToMeta(savedAt);
             return true;
         } catch (e) {
             console.error('保存分类数据失败:', e);

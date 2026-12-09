@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>比翼苍穹考据整理网站</title>
     <link rel="stylesheet" href="style.css">
+    <!-- 封面图床预连接：降低首屏卡片图片首包延迟 -->
+    <link rel="preconnect" href="https://i0.hdslb.com" crossorigin>
+    <link rel="preconnect" href="https://i1.hdslb.com" crossorigin>
+    <link rel="preconnect" href="https://i2.hdslb.com" crossorigin>
 </head>
 <body>
     <header class="header">
@@ -107,6 +111,7 @@
                     <div class="api-actions">
                         <button id="save-api-btn" class="btn btn-secondary">保存接口设置</button>
                         <button id="refresh-api-btn" class="btn btn-primary">手动刷新爬取</button>
+                        <button id="backfill-details-btn" class="btn btn-secondary">补充视频关键词（API）</button>
                     </div>
                     <p id="api-crawl-status" class="api-crawl-status"></p>
                     <div class="api-setting dev-tools-block">
@@ -317,6 +322,18 @@
                     <textarea id="batch-tags-input" rows="3" placeholder="关键词1, 关键词2, 关键词3..." style="width:100%;"></textarea>
                 </div>
 
+                <!-- 规则式打标签 -->
+                <div class="form-group" style="margin-top:16px;border-top:1px solid var(--border-color);padding-top:12px;">
+                    <label for="batch-tag-rules">规则式打标签（每行一条：标题包含词 =&gt; 标签1,标签2）</label>
+                    <textarea id="batch-tag-rules" rows="3" placeholder="硬核战双（文字版） =&gt; 硬核战双,文字版&#10;潮声回响 =&gt; 潮声回响" style="width:100%;"></textarea>
+                    <div style="display:flex;gap:8px;margin-top:8px;align-items:center;">
+                        <button type="button" id="batch-tag-rules-preview" class="btn btn-secondary btn-sm">预览命中</button>
+                        <button type="button" id="batch-tag-rules-apply" class="btn btn-primary btn-sm">按规则应用</button>
+                        <span id="batch-tag-rules-info" style="font-size:12px;color:var(--text-muted);"></span>
+                    </div>
+                    <p style="font-size:12px;color:var(--text-muted);margin-top:6px;">按规则应用时不依赖上方手动选择：标题命中规则的全部内容都会被加上对应标签（已有标签去重合并）。命中判断与「自动扫描分类」一致（忽略括号/空格差异）。</p>
+                </div>
+
                 <div class="form-actions" style="display:flex;gap:8px;justify-content:flex-end;">
                     <button type="button" id="cancel-batch-tags" class="btn btn-secondary">取消</button>
                     <button type="button" id="confirm-batch-tags" class="btn btn-primary">添加关键词</button>
@@ -372,15 +389,15 @@
     </div>
 
     <!-- 脚本引入 -->
-    <script src="https://cdn.jsdelivr.net/npm/flexsearch@0.7.31/dist/flexsearch.bundle.js"></script>
-    <script src="models.js"></script>
-    <script src="db.js"></script>
-    <script src="core.js"></script>
-    <script src="bilibili-crawler.js"></script>
-    <script src="dev-mode.js"></script>
-    <script src="ui.js"></script>
-    <script src="float-crawler.js"></script>
-    <script src="sync.js"></script>
-    <script src="app.js"></script>
+    <!-- 本地 vendored 库（CDN 兜底：不再依赖外部 CDN 可达性）+ 全量 defer：脚本不阻塞首屏解析，按序执行 -->
+    <script src="vendor/flexsearch.bundle.js" defer></script>
+    <script src="vendor/pinyin-pro.min.js" defer></script>
+    <script src="models.js" defer></script>
+    <script src="db.js" defer></script>
+    <script src="db-meta.js" defer></script>
+    <script src="core.js" defer></script>
+    <script src="dev-mode.js" defer></script>
+    <script src="ui.js" defer></script>
+    <script src="app.js" defer></script>
 </body>
 </html>

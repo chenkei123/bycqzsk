@@ -1221,16 +1221,17 @@
     <!-- ========== 状态提示 ========== -->
     <div id="gg-status-hint"></div>
 
-    <script src="models.js"></script>
-<script src="db.js"></script>
-<script src="scan-core.js"></script>
-<script src="sync.js"></script>
+    <script src="models.js" defer></script>
+<script src="db.js" defer></script>
+<script src="scan-core.js" defer></script>
+<script src="sync.js" defer></script>
 <script>
 // 生长线页面：打开时先拉取线上数据，有更新则应用后重载一次（保证图谱使用最新数据）
+// 注：defer 脚本在 DOMContentLoaded 之前按序执行完毕，此处可安全使用 KBCloudSync
 document.addEventListener('DOMContentLoaded', function () {
     if (window.KBCloudSync) { window.KBCloudSync.initLite(); }
 });
 </script>
-<script src="growth-graph.js"></script>
+<script src="growth-graph.js" defer></script>
 </body>
 </html>

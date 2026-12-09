@@ -550,6 +550,14 @@ body {
     width: 100%;
     height: 100%;
     object-fit: cover;
+    /* 渐进显示：加载完成前占位底色，onload 后淡入，避免逐张突兀弹出 */
+    opacity: 0;
+    background-color: var(--bg-secondary);
+    transition: opacity 0.35s ease;
+}
+
+.video-cover img.img-loaded {
+    opacity: 1;
 }
 
 .no-cover {

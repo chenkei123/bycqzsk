@@ -13,6 +13,17 @@ class LearningPlatformApp {
         try {
             console.log('正在初始化学习平台...');
 
+            // 启动看门狗：初始化若 12 秒仍未完成（例如未来有人在关键路径加入 await 网络），
+            // 强制隐藏加载遮罩并给出提示，保证用户永远能看到本地数据而不是白屏
+            this._bootWatchdog = setTimeout(function () {
+                if (!window.__learningPlatformApp || !window.__learningPlatformApp.isInitialized) {
+                    console.error('[看门狗] 启动超时，强制隐藏加载遮罩。请检查初始化关键路径是否被网络请求阻塞。');
+                    try {
+                        document.getElementById('loading-indicator')?.classList.add('hidden');
+                    } catch (e) {}
+                }
+            }, 12000);
+
             // 显示加载状态
             this.showLoading();
 
@@ -30,16 +41,6 @@ class LearningPlatformApp {
                 console.warn('数据迁移失败（不影响启动）:', e);
             }
 
-            // 云同步：拉取仓库里的 data.json。首次访问 / 换设备 / 换浏览器时自动填充本地库，
-            // 之后只有线上版本比本地新才会覆盖。失败静默处理，不影响离线使用。
-            if (window.KBCloudSync) {
-                try {
-                    this.syncResult = await window.KBCloudSync.init({ timeout: 8000 });
-                } catch (e) {
-                    console.warn('云同步未生效（不影响使用）:', e);
-                }
-            }
-
             console.log('初始化UI管理器...');
             initUIManager();
 
@@ -49,16 +50,11 @@ class LearningPlatformApp {
             // 初始化UI管理器
             await uiManager.initialize();
 
-            // 初始化B站爬虫
             console.log('初始化B站爬虫...');
-            this.bilibiliCrawler = new BilibiliCrawler();
-            await this.bilibiliCrawler.init(coreService);
-
-            if (uiManager && typeof uiManager.updateApiCrawlStatus === 'function') {
-                uiManager.updateApiCrawlStatus();
-            }
-
-            this.initFloatCrawler();
+            // 爬虫/悬浮窗/云同步均改为「空闲预载 + 后台执行」（加载矩阵 D1 档），不阻塞首屏
+            this._initCrawlerIdle();
+            this.initFloatCrawlerWhenNeeded();
+            this._initCloudSyncIdle();
 
             // 添加CSS样式（用于Toast消息）
             this.addToastStyles();
@@ -67,6 +63,7 @@ class LearningPlatformApp {
             this.hideLoading();
 
             this.isInitialized = true;
+            if (this._bootWatchdog) { clearTimeout(this._bootWatchdog); this._bootWatchdog = null; }
             console.log('学习平台初始化完成');
 
             this.exportMethods();
@@ -100,7 +97,6 @@ class LearningPlatformApp {
             }
             return response.text();
         };
-
         const copyText = async (text, successMsg) => {
             try {
                 await navigator.clipboard.writeText(text);
@@ -139,6 +135,97 @@ class LearningPlatformApp {
 
         this.floatCrawler.updateVisibility();
         this.floatCrawler.loadPendingImport();
+    }
+
+    /**
+     * 动态加载脚本（加载矩阵 D1/D2 档：空闲预载与面板级懒加载的基础设施）
+     */
+    _loadScript(src) {
+        return new Promise(function (resolve, reject) {
+            var s = document.createElement('script');
+            s.src = src;
+            s.onload = function () { resolve(); };
+            s.onerror = function () { reject(new Error('脚本加载失败: ' + src)); };
+            document.head.appendChild(s);
+        });
+    }
+
+    /**
+     * 空闲预载：页面 load 后 1 秒或浏览器空闲时执行（先到者），不占用首屏关键路径。
+     * 与二创网站 load-matrix 的「D2 空闲预载」策略一致。
+     */
+    _idlePreload(fn) {
+        var done = false;
+        var run = function () {
+            if (done) return;
+            done = true;
+            try { fn(); } catch (e) { console.warn('[空闲预载] 执行失败:', e); }
+        };
+        try {
+            if (window.requestIdleCallback) window.requestIdleCallback(run, { timeout: 5000 });
+        } catch (e) { /* 忽略 */ }
+        if (document.readyState === 'complete') {
+            setTimeout(run, 1000);
+        } else {
+            window.addEventListener('load', function () { setTimeout(run, 1000); });
+        }
+        setTimeout(run, 8000);   // 绝对兜底：任何情况下 8 秒内必定执行
+    }
+
+    /** B站爬虫：空闲预载脚本并初始化（自动爬取与文章链接迁移均为后台任务） */
+    _initCrawlerIdle() {
+        var self = this;
+        this._idlePreload(async function () {
+            try {
+                if (typeof BilibiliCrawler === 'undefined') {
+                    await self._loadScript('bilibili-crawler.js');
+                }
+                self.bilibiliCrawler = new BilibiliCrawler();
+                await self.bilibiliCrawler.init(coreService);
+                if (uiManager && typeof uiManager.updateApiCrawlStatus === 'function') {
+                    uiManager.updateApiCrawlStatus();
+                }
+                console.log('[空闲预载] B站爬虫已就绪');
+            } catch (e) {
+                console.warn('[空闲预载] 爬虫初始化失败（不影响浏览）:', e);
+            }
+        });
+    }
+
+    /** 云同步：空闲预载脚本后后台执行（拉取成功会自动刷新视图） */
+    _initCloudSyncIdle() {
+        var self = this;
+        this._idlePreload(async function () {
+            try {
+                if (!window.KBCloudSync) {
+                    await self._loadScript('sync.js');
+                }
+                self.syncResult = window.KBCloudSync.init({ timeout: 45000 }).catch(function (e) {
+                    console.warn('云同步未生效（不影响使用）:', e);
+                });
+            } catch (e) {
+                console.warn('[空闲预载] 云同步初始化失败:', e);
+            }
+        });
+    }
+
+    /** B站悬浮窗：仅开发者模式按需加载（游客零开销） */
+    initFloatCrawlerWhenNeeded() {
+        var self = this;
+        var isDev = false;
+        try { isDev = localStorage.getItem('developerMode') === 'true'; } catch (e) {}
+        if (!isDev) return;
+        this._idlePreload(async function () {
+            try {
+                if (typeof FloatCrawler === 'undefined') {
+                    await self._loadScript('float-crawler.js');
+                }
+                self.initFloatCrawler();
+                console.log('[空闲预载] 悬浮窗已就绪');
+            } catch (e) {
+                console.warn('[空闲预载] 悬浮窗初始化失败:', e);
+            }
+        });
     }
 
     /**

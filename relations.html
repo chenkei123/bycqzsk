@@ -146,6 +146,25 @@
             width: 100%;
         }
 
+        /* 小地图（叠加在图谱容器右下角，不随内容滚动） */
+        #minimap-wrap {
+            position: absolute;
+            right: 14px;
+            bottom: 60px;
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            background: var(--bg-primary);
+            padding: 3px;
+            z-index: 60;
+            display: none;
+            cursor: crosshair;
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+        }
+
+        #minimap-canvas {
+            display: block;
+        }
+
         .relations-container {
             position: relative;
             width: 100%;
@@ -286,6 +305,36 @@
         /* 自动扫描关联：候选边（琥珀色虚线）与权重线粗 */
         .edge-candidate {
             background: repeating-linear-gradient(90deg, rgba(245, 158, 11, 0.85) 0 10px, transparent 10px 17px);
+        }
+
+        /* 多选批量：节点列表选中态 */
+        .node-item.multi-selected {
+            outline: 2px solid var(--primary-color);
+            background: rgba(99, 102, 241, 0.15);
+        }
+
+        /* 多选批量：画布节点选中态与框选矩形 */
+        .node.multi-selected {
+            box-shadow: 0 0 0 3px var(--primary-color);
+        }
+
+        .rubber-select {
+            position: absolute;
+            border: 1px dashed var(--primary-color);
+            background: rgba(99, 102, 241, 0.08);
+            z-index: 40;
+            pointer-events: none;
+        }
+
+        /* 路径查询高亮 */
+        .path-highlight-node {
+            box-shadow: 0 0 0 3px #f59e0b;
+        }
+
+        .path-highlight-edge {
+            background: #f59e0b !important;
+            height: 4px !important;
+            z-index: 8;
         }
 
         .scan-tip {
@@ -661,9 +710,23 @@
                 <button id="auto-scan-btn" class="btn btn-secondary" style="display:none;">自动扫描关联</button>
                 <button id="show-master-graph-btn" class="btn btn-secondary">显示总关系图谱</button>
                 <button id="edit-in-growth-btn" class="btn btn-secondary" style="display:none;">在生长线中编辑</button>
+                <button id="graph-path-btn" class="btn btn-secondary">路径查询</button>
+                <button id="graph-analysis-btn" class="btn btn-secondary">图谱分析</button>
+                <button id="replay-btn" class="btn btn-secondary">时间回放</button>
+                <button id="graph-relayout-btn" class="btn btn-secondary">整理布局</button>
+                <button id="undo-btn" class="btn btn-secondary" title="Ctrl+Z">撤销</button>
+                <button id="redo-btn" class="btn btn-secondary" title="Ctrl+Y">重做</button>
+                <button id="export-graph-btn" class="btn btn-secondary">导出图谱</button>
+                <button id="import-graph-btn" class="btn btn-secondary" style="display:none;">导入图谱</button>
+                <button id="semantic-scan-btn" class="btn btn-secondary" style="display:none;" title="实验功能：本地语义模型找相似内容">语义相似（实验）</button>
+                <button id="semantic-clear-btn" class="btn btn-secondary" style="display:none;" title="清空本地语义向量缓存（下次语义分析需重新编码）">清语义缓存</button>
+                <button id="snapshot-btn" class="btn btn-secondary" style="display:none;">图谱快照</button>
                 <span style="margin-left:16px;border-left:1px solid var(--border-color);padding-left:16px;display:inline-flex;align-items:center;gap:6px;">
                     <button id="graph-mode-video" class="btn btn-sm btn-primary" style="padding:4px 12px;font-size:12px;">视频</button>
                     <button id="graph-mode-article" class="btn btn-sm btn-secondary" style="padding:4px 12px;font-size:12px;">文章</button>
+                    <select id="edge-type-filter" title="按关系类型过滤" style="padding:4px 8px;font-size:12px;border:1px solid var(--border-color);border-radius:4px;background:var(--bg-secondary);color:var(--text-primary);">
+                        <option value="">全部关系</option>
+                    </select>
                 </span>
             </div>
 
@@ -674,6 +737,9 @@
                     <div class="graph-empty-hint" id="graph-empty-hint">
                         <p>点击左侧可用节点，查看该节点的关系图谱</p>
                     </div>
+                </div>
+                <div id="minimap-wrap" title="小地图：点击跳转到对应位置">
+                    <canvas id="minimap-canvas" width="176" height="120"></canvas>
                 </div>
                 <div class="zoom-controls">
                     <button id="zoom-in-btn" class="btn btn-sm btn-secondary" title="放大">＋</button>
@@ -786,6 +852,12 @@
             </div>
             <div id="edge-edit-info" style="font-size:12px;color:var(--text-muted,#8b8fa3);margin-bottom:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"></div>
             <div class="form-group">
+                <label for="edge-edit-type">关系类型</label>
+                <select id="edge-edit-type">
+                    <option value="">（未分类）</option>
+                </select>
+            </div>
+            <div class="form-group">
                 <label for="edge-edit-label">关系标签（共同标签等）</label>
                 <input type="text" id="edge-edit-label" placeholder="输入新的关系标签">
             </div>
@@ -793,6 +865,126 @@
                 <button type="button" id="edge-edit-delete" class="btn btn-secondary" style="color:#ef4444;">删除关系</button>
                 <button type="button" id="edge-edit-cancel" class="btn btn-secondary">取消</button>
                 <button type="button" id="edge-edit-save" class="btn btn-primary">保存</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 导出图谱弹窗（标准互操作格式） -->
+    <div id="export-graph-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">导出图谱</h2>
+                <span class="close" id="export-graph-close">&times;</span>
+            </div>
+            <p style="font-size:12px;color:var(--text-muted,#8b8fa3);margin:0 0 10px;">导出当前模式过滤后的节点与关系（含类型）。GraphML/GEXF 可导入 Gephi 等图分析工具；DOT 可配合 Graphviz 渲染；Obsidian Canvas 可直接作为白板文件打开。</p>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+                <button type="button" class="btn btn-primary" data-export-format="graphml">GraphML</button>
+                <button type="button" class="btn btn-secondary" data-export-format="gexf">GEXF</button>
+                <button type="button" class="btn btn-secondary" data-export-format="dot">DOT</button>
+                <button type="button" class="btn btn-secondary" data-export-format="canvas">Obsidian Canvas</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 图谱快照弹窗（仅开发者；存储在 IndexedDB KBMetaDB） -->
+    <div id="snapshot-modal" class="modal">
+        <div class="modal-content" style="width:90%;max-width:620px;">
+            <div class="modal-header">
+                <h2 class="modal-title">图谱快照</h2>
+                <span class="close" id="snapshot-modal-close">&times;</span>
+            </div>
+            <p style="font-size:12px;color:var(--text-muted,#8b8fa3);margin:0 0 10px;">为整张图谱（全部节点与关系）保存带时间戳的快照，最多保留 10 份，可查看与当前图谱的差异并一键恢复。误删/误清空时可用于找回。</p>
+            <div style="display:flex;gap:8px;margin-bottom:10px;">
+                <button type="button" id="snapshot-create-btn" class="btn btn-primary btn-sm">创建当前快照</button>
+                <button type="button" id="snapshot-refresh-btn" class="btn btn-secondary btn-sm">刷新列表</button>
+            </div>
+            <div id="snapshot-list" style="max-height:52vh;overflow-y:auto;"></div>
+        </div>
+    </div>
+
+    <!-- 时间回放面板（按收录时间回放图谱生长，纯视图不落盘） -->
+    <div id="replay-panel" style="position:fixed;bottom:16px;left:16px;background:var(--bg-primary);border:1px solid var(--border-color);border-radius:8px;padding:10px 14px;font-size:12px;z-index:500;display:none;flex-direction:column;gap:6px;min-width:320px;box-shadow:0 8px 24px rgba(0,0,0,0.2);">
+        <div style="display:flex;align-items:center;gap:8px;">
+            <strong style="font-size:13px;">时间回放</strong>
+            <span id="replay-label" style="color:var(--text-muted,#8b8fa3);"></span>
+            <span style="flex:1;"></span>
+            <button type="button" id="replay-play-btn" class="btn btn-sm btn-primary">▶ 播放</button>
+            <button type="button" id="replay-exit-btn" class="btn btn-sm btn-secondary">退出回放</button>
+        </div>
+        <input type="range" id="replay-slider" min="0" max="0" value="0" step="1" style="width:100%;">
+        <div id="replay-count" style="color:var(--text-muted,#8b8fa3);"></div>
+    </div>
+
+    <!-- 导入图谱弹窗（GraphML / GEXF / Obsidian Canvas，仅开发者） -->
+    <div id="import-graph-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">导入图谱</h2>
+                <span class="close" id="import-graph-close">&times;</span>
+            </div>
+            <p style="font-size:12px;color:var(--text-muted,#8b8fa3);margin:0 0 10px;">支持本站导出的 GraphML / GEXF / Obsidian Canvas 文件。导入与现有图谱合并：新节点作为自定义节点加入，关系去重后追加，可通过「撤销」回退。</p>
+            <div class="form-group">
+                <input type="file" id="import-graph-file" accept=".graphml,.gexf,.canvas,.json,.xml">
+            </div>
+            <div id="import-graph-preview" style="font-size:12px;max-height:220px;overflow-y:auto;margin-bottom:10px;border:1px solid var(--border-color);border-radius:6px;padding:8px;display:none;"></div>
+            <div class="form-actions">
+                <button type="button" id="import-graph-cancel" class="btn btn-secondary">取消</button>
+                <button type="button" id="import-graph-confirm" class="btn btn-primary" disabled>确认导入</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 多选批量操作条（在可用节点列表中 Ctrl+点击多选后显示） -->
+    <div id="batch-bar" style="position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--bg-primary);border:1px solid var(--primary-color);border-radius:8px;padding:8px 14px;font-size:13px;z-index:500;display:none;align-items:center;gap:10px;white-space:nowrap;">
+        <span>已选 <span id="batch-count">0</span> 个节点</span>
+        <button type="button" id="batch-tag-btn" class="btn btn-sm btn-primary">批量打标签</button>
+        <button type="button" id="batch-hide-btn" class="btn btn-sm btn-secondary">从图谱移除</button>
+        <button type="button" id="batch-exit-btn" class="btn btn-sm btn-secondary">退出多选</button>
+    </div>
+
+    <!-- 关联路径查询弹窗 -->
+    <div id="path-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">关联路径查询</h2>
+                <span class="close" id="path-modal-close">&times;</span>
+            </div>
+            <div class="form-group">
+                <label for="path-source">起点节点</label>
+                <select id="path-source"></select>
+            </div>
+            <div class="form-group">
+                <label for="path-target">终点节点</label>
+                <select id="path-target"></select>
+            </div>
+            <div class="form-actions">
+                <button type="button" id="path-clear-btn" class="btn btn-secondary">清除高亮</button>
+                <button type="button" id="path-find-btn" class="btn btn-primary">查找路径</button>
+            </div>
+            <div id="path-result" style="margin-top:12px;font-size:13px;line-height:1.8;"></div>
+        </div>
+    </div>
+
+    <!-- 图谱分析弹窗（PageRank 关键内容 / 社区聚类） -->
+    <div id="analysis-modal" class="modal">
+        <div class="modal-content" style="width:90%;max-width:560px;">
+            <div class="modal-header">
+                <h2 class="modal-title">图谱分析</h2>
+                <span class="close" id="analysis-modal-close">&times;</span>
+            </div>
+            <div id="analysis-pagerank-section">
+                <h3 style="font-size:14px;margin:0 0 6px;">关键内容（PageRank · 度中心性）</h3>
+                <p style="font-size:12px;color:var(--text-muted,#8b8fa3);margin:0 0 8px;">基于当前模式过滤后的图谱计算，列出在网络中最核心的内容；点击条目可在画布中高亮定位。</p>
+                <div id="analysis-pagerank-list" style="max-height:240px;overflow-y:auto;"></div>
+            </div>
+            <div id="analysis-community-section" style="border-top:1px solid var(--border-color);margin-top:14px;padding-top:12px;">
+                <h3 style="font-size:14px;margin:0 0 6px;">社区聚类（标签传播）</h3>
+                <p style="font-size:12px;color:var(--text-muted,#8b8fa3);margin:0 0 8px;">按关联紧密程度自动把内容分成若干社区，可临时着色查看，不影响已保存数据。</p>
+                <div id="analysis-community-list" style="max-height:200px;overflow-y:auto;margin-bottom:8px;"></div>
+                <div style="display:flex;gap:8px;">
+                    <button type="button" id="community-color-btn" class="btn btn-sm btn-primary">按社区着色</button>
+                    <button type="button" id="community-clear-btn" class="btn btn-sm btn-secondary">清除着色</button>
+                </div>
             </div>
         </div>
     </div>
@@ -869,1962 +1061,15 @@
         <button type="button" class="btn btn-sm btn-secondary" id="scan-candidate-clear" style="color:#ef4444;">清空候选</button>
     </div>
 
-    <script src="models.js"></script>
-    <script src="db.js"></script>
-    <script src="core.js"></script>
-    <script src="scan-core.js"></script>
-    <script src="sync.js"></script>
-    <script>
-    // 关系图谱页面：打开时先拉取线上数据，有更新则应用后重载一次
-    document.addEventListener('DOMContentLoaded', function () {
-        if (window.KBCloudSync) { window.KBCloudSync.initLite(); }
-    });
-    </script>
-    <script>
-        class RelationsGraph {
-            constructor() {
-                this.nodes = [];
-                this.edges = [];
-                this.isDragging = false;
-                this.draggedNode = null;
-                this.dragOffset = { x: 0, y: 0 };
-                this.canvas = document.getElementById('relations-canvas');
-                this.container = document.getElementById('relations-container');
-                this.graphContent = document.getElementById('graph-content');
-                this.nodeListContainer = document.getElementById('node-list-container');
-                this.nodeListSearch = document.getElementById('node-list-search');
-                this.nodeListSearchClear = document.getElementById('node-list-search-clear');
-                this.nodeSearchKeyword = ''; // 可用节点搜索关键词
-                this.visibleNodeIds = new Set();
-                this.zoomLevel = 1;
-                this.relationModal = document.getElementById('relation-modal');
-                this.relationForm = document.getElementById('relation-form');
-                this.sourceNodeSelect = document.getElementById('source-node');
-                this.targetNodeSelect = document.getElementById('target-node');
-                this.relationLabelInput = document.getElementById('relation-label');
-                this.nodeRelationsPanel = document.getElementById('node-relations-panel');
-                this.nodeRelationsList = document.getElementById('node-relations-list');
-                this.addRelationFromNodeBtn = document.getElementById('add-relation-from-node-btn');
-                this.nodeModal = document.getElementById('node-modal');
-                this.nodeForm = document.getElementById('node-form');
-                this.isDeveloper = this.checkDeveloperMode();
-                var savedMode = null;
-                try { savedMode = localStorage.getItem('kb_graphMode'); } catch (e) {}
-                this.graphMode = savedMode || 'video';
-                if (typeof initVideoDB === 'function') {
-                    initVideoDB();
-                }
-                this.init();
-            }
-
-            checkDeveloperMode() {
-                const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
-                const isDevMode = localStorage.getItem('developerMode') === 'true';
-                return isLocalhost || isDevMode;
-            }
-
-            async init() {
-                await this.loadNodes();
-                this.initEventListeners();
-                this.applyGraphMode();
-                this.renderGraph();
-                await this.loadSavedGraph();
-                // 从 IndexedDB 恢复持久化的关系数据（作为 localStorage 被清理后的双保险）
-                await this.restoreEdgesFromIndexedDB();
-                this.updateAdminUI();
-                this.initAutoScan();
-                this.initEdgeEdit();
-            }
-
-            updateAdminUI() {
-                var devBtns = [
-                    'add-node-btn',
-                    'add-relation-btn',
-                    'clear-all-btn',
-                    'show-master-graph-btn',
-                    'edit-in-growth-btn'
-                ];
-                devBtns.forEach(function(id) {
-                    var btn = document.getElementById(id);
-                    if (btn) {
-                        btn.style.display = this.isDeveloper ? 'inline-block' : 'none';
-                    }
-                }, this);
-                // 导航栏「生长线」链接仅开发者可见
-                var navGrowth = document.getElementById('nav-growth-graph');
-                if (navGrowth) {
-                    navGrowth.style.display = this.isDeveloper ? '' : 'none';
-                }
-            }
-
-            applyGraphMode() {
-                // 高亮当前模式按钮
-                var videoBtn = document.getElementById('graph-mode-video');
-                var articleBtn = document.getElementById('graph-mode-article');
-                if (videoBtn && articleBtn) {
-                    videoBtn.className = 'btn btn-sm ' + (this.graphMode === 'video' ? 'btn-primary' : 'btn-secondary');
-                    articleBtn.className = 'btn btn-sm ' + (this.graphMode === 'article' ? 'btn-primary' : 'btn-secondary');
-                }
-            }
-
-            setGraphMode(mode) {
-                this.graphMode = mode;
-                try {
-                    localStorage.setItem('kb_graphMode', mode);
-                } catch (e) {
-                    console.warn('[setGraphMode] 保存模式到 localStorage 失败（可能超出配额）:', e);
-                }
-                this.applyGraphMode();
-                this.visibleNodeIds.clear();
-                this.renderGraph();
-                this.updateNodeList();
-            }
-
-            getFilteredNodes() {
-                if (this.graphMode === 'all') return this.nodes;
-                return this.nodes.filter(function(n) {
-                    // 自定义节点（无 type）始终显示；有 type 的按模式过滤
-                    return !n.type || n.type === this.graphMode;
-                }.bind(this));
-            }
-
-            getFilteredEdges() {
-                var modeNodes = this.getFilteredNodes();
-                var modeIds = new Set(modeNodes.map(function(n) { return n.id; }));
-                return this.edges.filter(function(e) {
-                    return modeIds.has(e.source) && modeIds.has(e.target);
-                });
-            }
-
-            async loadNodes() {
-                try {
-                    await videoDB.init();
-                    const videos = await videoDB.getAllVideos();
-                    this.nodes = videos.map((video, index) => ({
-                        id: video.id,
-                        title: video.title,
-                        type: video.type || 'video',
-                        url: video.url || '',
-                        desc: video.desc || '',
-                        tags: video.tags || [],
-                        addDate: video.addDate || 0,
-                        x: 100 + (index % 3) * 200,
-                        y: 100 + Math.floor(index / 3) * 150
-                    }));
-                    this.updateNodeList();
-                    this.updateNodeSelects();
-                } catch (error) {
-                    console.error('加载节点失败:', error);
-                }
-            }
-
-            initEventListeners() {
-                // 可用节点搜索功能（仅搜索可用节点列表）
-                if (this.nodeListSearch) {
-                    this.nodeListSearch.addEventListener('input', (e) => {
-                        this.nodeSearchKeyword = e.target.value.trim();
-                        // 显示/隐藏清除按钮
-                        if (this.nodeListSearchClear) {
-                            if (this.nodeSearchKeyword) {
-                                this.nodeListSearchClear.classList.add('visible');
-                            } else {
-                                this.nodeListSearchClear.classList.remove('visible');
-                            }
-                        }
-                        this.updateNodeList();
-                    });
-                }
-                if (this.nodeListSearchClear) {
-                    this.nodeListSearchClear.addEventListener('click', () => {
-                        if (this.nodeListSearch) {
-                            this.nodeListSearch.value = '';
-                            this.nodeSearchKeyword = '';
-                            this.nodeListSearchClear.classList.remove('visible');
-                            this.updateNodeList();
-                        }
-                    });
-                }
-
-                // 关系模态框事件
-                document.querySelector('#relation-modal .close')?.addEventListener('click', () => {
-                    this.relationModal.style.display = 'none';
-                });
-
-                document.getElementById('cancel-relation').addEventListener('click', () => {
-                    this.relationModal.style.display = 'none';
-                });
-
-                this.relationForm.addEventListener('submit', (e) => {
-                    e.preventDefault();
-                    this.addRelation();
-                });
-
-                // 节点模态框事件
-                document.getElementById('node-modal-close')?.addEventListener('click', () => {
-                    this.nodeModal.style.display = 'none';
-                });
-                document.getElementById('cancel-node')?.addEventListener('click', () => {
-                    this.nodeModal.style.display = 'none';
-                });
-                this.nodeForm?.addEventListener('submit', (e) => {
-                    e.preventDefault();
-                    this.addCustomNode();
-                });
-
-                // 节点来源切换
-                const nodeSourceType = document.getElementById('node-source-type');
-                if (nodeSourceType) {
-                    nodeSourceType.addEventListener('change', () => {
-                        const isExisting = nodeSourceType.value === 'existing';
-                        document.getElementById('node-existing-group').style.display = isExisting ? '' : 'none';
-                        document.getElementById('node-custom-group').style.display = isExisting ? 'none' : '';
-                    });
-                }
-
-                window.addEventListener('click', (e) => {
-                    if (e.target === this.relationModal) {
-                        this.relationModal.style.display = 'none';
-                    }
-                    if (e.target === this.nodeModal) {
-                        this.nodeModal.style.display = 'none';
-                    }
-                });
-
-                // 控制按钮事件
-                document.getElementById('add-relation-btn').addEventListener('click', () => {
-                    if (this.isDeveloper) {
-                        this.relationModal.style.display = 'block';
-                    }
-                });
-
-                document.getElementById('add-node-btn').addEventListener('click', async () => {
-                    if (this.isDeveloper) {
-                        // 每次打开模态框时重新加载下拉列表，确保显示最新数据
-                        await this.loadExistingVideosForNodeSelect();
-                        // 重置表单为默认状态（从已有视频中选择）
-                        const sourceTypeSelect = document.getElementById('node-source-type');
-                        if (sourceTypeSelect) sourceTypeSelect.value = 'existing';
-                        document.getElementById('node-existing-group').style.display = '';
-                        document.getElementById('node-custom-group').style.display = 'none';
-                        this.nodeModal.style.display = 'block';
-                    }
-                });
-
-                document.getElementById('clear-all-btn').addEventListener('click', () => {
-                    if (confirm('确定要清空图谱显示吗？已扫描的关系将保留。')) {
-                        this.visibleNodeIds.clear();
-                        this.renderGraph();
-                    }
-                });
-
-                document.getElementById('save-graph-btn').addEventListener('click', async () => {
-                    await this.saveGraph();
-                });
-
-document.getElementById('load-graph-btn').addEventListener('click', async () => {
-// 游客模式：先加载已保存图谱，若无则自动扫描节点关系
-if (!this.isDeveloper) {
-var hasSaved = false;
-try { hasSaved = !!(await videoDB.loadGraphData('relationsGraph')); } catch (e) {}
-if (hasSaved) {
-await this.loadSavedGraph();
-} else {
-this.guestAutoScanAll();
-}
-} else {
-await this.loadSavedGraph();
-}
-});
-
-                // 显示总关系图谱（分批懒加载）
-                document.getElementById('show-master-graph-btn')?.addEventListener('click', async () => {
-                    await this.loadMasterGraph();
-                });
-
-                // 在生长线中编辑当前节点图谱
-                document.getElementById('edit-in-growth-btn')?.addEventListener('click', async () => {
-                    await this.editInGrowthGraph();
-                });
-
-                // 从当前节点添加关系（预填源节点）
-                document.getElementById('add-relation-from-node-btn')?.addEventListener('click', () => {
-                    if (!this.currentCenterNodeId) return;
-                    // 打开关系模态框，预填源节点
-                    this.updateNodeSelects();
-                    if (this.sourceNodeSelect) this.sourceNodeSelect.value = this.currentCenterNodeId;
-                    this.relationModal.style.display = 'block';
-                });
-
-                // 图谱模式切换
-                document.getElementById('graph-mode-video')?.addEventListener('click', () => {
-                    this.setGraphMode('video');
-                });
-                document.getElementById('graph-mode-article')?.addEventListener('click', () => {
-                    this.setGraphMode('article');
-                });
-
-                // 可用节点面板折叠切换
-                var toggleBtn = document.getElementById('node-list-toggle');
-                var panel = document.getElementById('node-list-panel');
-                if (toggleBtn && panel) {
-                    // 恢复保存的状态
-                    var savedState = null;
-                    try { savedState = localStorage.getItem('kb_nodeListCollapsed'); } catch (e) {}
-                    if (savedState === 'true') {
-                        panel.classList.add('collapsed');
-                        toggleBtn.textContent = '▶';
-                    }
-                    toggleBtn.addEventListener('click', function() {
-                        var isCollapsed = panel.classList.toggle('collapsed');
-                        toggleBtn.textContent = isCollapsed ? '▶' : '◀';
-                        try {
-                            localStorage.setItem('kb_nodeListCollapsed', isCollapsed);
-                        } catch (e) {
-                            console.warn('[节点列表折叠] 保存状态到 localStorage 失败（可能超出配额）:', e);
-                        }
-                        // 触发大小变化,让canvas或节点重绘
-                        window.dispatchEvent(new Event('resize'));
-                    });
-                }
-
-                // 可用节点刷新按钮
-                var refreshBtn = document.getElementById('node-list-refresh');
-                if (refreshBtn) {
-                    refreshBtn.addEventListener('click', async () => {
-                        refreshBtn.classList.add('spinning');
-                        try {
-                            await this.loadNodes();
-                            this.updateNodeList();
-                            this.updateNodeSelects();
-                            // 如果当前有选中的中心节点，保持其可见性
-                            if (this.currentCenterNodeId) {
-                                this.showNodeWithRelations(this.currentCenterNodeId);
-                            }
-                        } catch (e) {
-                            console.error('刷新节点列表失败:', e);
-                        } finally {
-                            refreshBtn.classList.remove('spinning');
-                        }
-                    });
-                }
-
-                // 容器事件
-                this.container.addEventListener('mousedown', (e) => {
-                    const nodeEl = e.target.closest('.node');
-                    if (nodeEl && !e.target.closest('.node-remove-btn')) {
-                        this.startDrag(e, nodeEl);
-                    }
-                });
-
-                // 双击节点跳转到对应链接
-                this.container.addEventListener('dblclick', (e) => {
-                    const nodeEl = e.target.closest('.node');
-                    if (nodeEl) {
-                        const nodeId = nodeEl.dataset.nodeId;
-                        const node = this.nodes.find(n => n.id === nodeId);
-                        if (node && node.url) {
-                            window.open(node.url, '_blank');
-                        }
-                    }
-                });
-
-                document.addEventListener('mousemove', (e) => {
-                    this.drag(e);
-                });
-
-                document.addEventListener('mouseup', () => {
-                    this.endDrag();
-                });
-
-                // 缩放控制
-                document.getElementById('zoom-in-btn')?.addEventListener('click', () => {
-                    this.zoomIn();
-                });
-                document.getElementById('zoom-out-btn')?.addEventListener('click', () => {
-                    this.zoomOut();
-                });
-                document.getElementById('zoom-reset-btn')?.addEventListener('click', () => {
-                    this.resetZoom();
-                });
-
-                // 鼠标滚轮缩放
-                this.container.addEventListener('wheel', (e) => {
-                    e.preventDefault();
-                    var delta = e.deltaY > 0 ? 1 / 1.15 : 1.15;
-                    this.setZoom(this.zoomLevel * delta);
-                }, { passive: false });
-            }
-
-            startDrag(e, nodeEl) {
-                this.isDragging = true;
-                this.draggedNode = nodeEl;
-                const rect = nodeEl.getBoundingClientRect();
-                this.dragOffset.x = e.clientX - rect.left;
-                this.dragOffset.y = e.clientY - rect.top;
-            }
-
-            drag(e) {
-                if (!this.isDragging || !this.draggedNode) return;
-                
-                const graphRect = this.graphContent.getBoundingClientRect();
-                const x = (e.clientX - graphRect.left - this.dragOffset.x) / this.zoomLevel;
-                const y = (e.clientY - graphRect.top - this.dragOffset.y) / this.zoomLevel;
-                
-                this.draggedNode.style.left = `${Math.max(0, x)}px`;
-                this.draggedNode.style.top = `${Math.max(0, y)}px`;
-                
-                const nodeId = this.draggedNode.dataset.nodeId;
-                const node = this.nodes.find(n => n.id === nodeId);
-                if (node) {
-                    node.x = x;
-                    node.y = y;
-                    this.renderEdges();
-                }
-            }
-
-            endDrag() {
-                this.isDragging = false;
-                this.draggedNode = null;
-            }
-
-            updateNodeList() {
-                if (!this.nodeListContainer) return;
-                this.nodeListContainer.innerHTML = '';
-                var filtered = this.getFilteredNodes();
-                // 应用搜索过滤（仅搜索可用节点列表，不影响图谱显示）
-                var keyword = this.nodeSearchKeyword;
-                if (keyword) {
-                    var kw = keyword.toLowerCase();
-                    filtered = filtered.filter(function (node) {
-                        return (node.title && node.title.toLowerCase().indexOf(kw) >= 0) ||
-                               (node.desc && node.desc.toLowerCase().indexOf(kw) >= 0) ||
-                               (Array.isArray(node.tags) && node.tags.some(function (t) {
-                                   return String(t).toLowerCase().indexOf(kw) >= 0;
-                               }));
-                    });
-                }
-                if (filtered.length === 0) {
-                    var emptyMsg = document.createElement('div');
-                    emptyMsg.style.cssText = 'text-align:center;color:var(--text-secondary,#8b8fa3);font-size:var(--font-size-sm);padding:16px 8px;';
-                    emptyMsg.textContent = keyword ? '未找到匹配的节点' : '暂无可用节点';
-                    this.nodeListContainer.appendChild(emptyMsg);
-                    return;
-                }
-                filtered.forEach(node => {
-                    const nodeItem = document.createElement('div');
-                    nodeItem.className = 'node-item ' + (node.type || '');
-                    nodeItem.textContent = node.title || '未命名';
-                    nodeItem.dataset.nodeId = node.id;
-                    nodeItem.addEventListener('click', () => {
-                        this.showNodeWithRelations(node.id);
-                    });
-                    this.nodeListContainer.appendChild(nodeItem);
-                });
-            }
-
-            updateNodeSelects() {
-                this.sourceNodeSelect.innerHTML = '<option value="">请选择源节点</option>';
-                this.targetNodeSelect.innerHTML = '<option value="">请选择目标节点</option>';
-                
-                // 节点模态框中的下拉列表由按钮点击时单独填充，避免竞态
-
-                var filtered = this.getFilteredNodes();
-                filtered.forEach(node => {
-                    const sourceOption = document.createElement('option');
-                    sourceOption.value = node.id;
-                    sourceOption.textContent = node.title;
-                    this.sourceNodeSelect.appendChild(sourceOption);
-                    
-                    const targetOption = document.createElement('option');
-                    targetOption.value = node.id;
-                    targetOption.textContent = node.title;
-                    this.targetNodeSelect.appendChild(targetOption);
-                });
-            }
-
-            async loadExistingVideosForNodeSelect() {
-                const nodeSelect = document.getElementById('node-select');
-                if (!nodeSelect) return;
-
-                nodeSelect.innerHTML = '<option value="">请选择已有视频/文章</option>';
-
-                var videos = [];
-                try {
-                    if (typeof videoDB !== 'undefined' && videoDB) {
-                        await videoDB.init();
-                        videos = await videoDB.getAllVideos();
-                    }
-                } catch (e) {
-                    console.error('loadExistingVideosForNodeSelect error:', e);
-                }
-
-                // 根据当前图谱模式过滤
-                if (this.graphMode !== 'all') {
-                    videos = videos.filter(function(v) { return v.type === this.graphMode; }.bind(this));
-                }
-
-                videos.forEach(video => {
-                    const option = document.createElement('option');
-                    option.value = video.id;
-                    option.textContent = `[${video.type === 'video' ? '视频' : '文章'}] ${video.title}`;
-                    option.dataset.type = video.type;
-                    option.dataset.url = video.url || '';
-                    option.dataset.title = video.title;
-                    option.dataset.desc = video.desc || '';
-                    option.dataset.tags = (video.tags || []).join(',');
-                    nodeSelect.appendChild(option);
-                });
-            }
-
-            addNodeToGraph(node) {
-                const existingNode = this.graphContent.querySelector(`.node[data-node-id="${node.id}"]`);
-                if (existingNode) return;
-                
-                const nodeEl = document.createElement('div');
-                nodeEl.className = `node ${node.type}`;
-                nodeEl.dataset.nodeId = node.id;
-                nodeEl.style.left = `${node.x}px`;
-                nodeEl.style.top = `${node.y}px`;
-                nodeEl.innerHTML = `
-                    <div class="node-type">${node.type === 'video' ? '视频' : '文章'}</div>
-                    <div class="node-title">${node.title}</div>
-                    ${node.isCustom ? '<div class="node-type" style="background:#fef3c7;color:#92400e;font-size:10px;padding:1px 4px;border-radius:4px;margin-top:2px;">自定义</div>' : ''}
-                    <button class="btn btn-sm btn-secondary node-remove-btn" data-node-id="${node.id}" style="position:absolute;top:2px;right:2px;font-size:10px;padding:0 4px;">×</button>
-                `;
-                this.graphContent.appendChild(nodeEl);
-
-                nodeEl.querySelector('.node-remove-btn')?.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    if (node.isCustom && confirm('确定要删除自定义节点「' + node.title + '」及其所有关联吗？')) {
-                        this.nodes = this.nodes.filter(n => n.id !== node.id);
-                        this.edges = this.edges.filter(ed => ed.source !== node.id && ed.target !== node.id);
-                        this.visibleNodeIds.delete(node.id);
-                        this.updateNodeList();
-                        this.updateNodeSelects();
-                        this.renderGraph();
-                    } else {
-                        this.visibleNodeIds.delete(node.id);
-                        this.renderGraph();
-                    }
-                });
-            }
-
-            showNodeWithRelations(nodeId) {
-                // 清空之前显示的节点，仅显示以当前节点为中心的关系
-                this.visibleNodeIds.clear();
-                this.visibleNodeIds.add(nodeId);
-                // 记录当前中心节点（用于「在生长线中编辑」和增量扫描）
-                this.currentCenterNodeId = nodeId;
-
-                // ===== 径向布局：以选中节点为中心，按关系强度决定半径距离 =====
-                this._applyRadialLayout(nodeId);
-
-                // ===== 分批加载：初始只加载中心 + 关系最密切的若干节点 =====
-                this._initRadialBatchLoad(nodeId);
-
-                // 显示「在生长线中编辑」按钮（仅开发者模式）
-                var editBtn = document.getElementById('edit-in-growth-btn');
-                if (editBtn) editBtn.style.display = this.isDeveloper ? '' : 'none';
-
-                this.renderGraph();
-                this.renderNodeRelations(nodeId);
-            }
-
-            /**
-             * 径向布局算法：以 centerNodeId 为中心，按关系强度决定半径
-             * 关系越密切（共同标签/关键词越多）半径越小（距离越近）
-             */
-            _applyRadialLayout(centerNodeId) {
-                var centerNode = this.nodes.find(function(n) { return n.id === centerNodeId; });
-                if (!centerNode) return;
-
-                // 中心节点放在 graph-content 的中心（3000×2000 画布的中心点）
-                var CENTER_X = 1500;
-                var CENTER_Y = 1000;
-                centerNode.x = CENTER_X;
-                centerNode.y = CENTER_Y;
-
-                // 收集所有与中心节点有关系的节点
-                var relatedNodes = [];
-                for (var i = 0; i < this.edges.length; i++) {
-                    var edge = this.edges[i];
-                    var otherId = null;
-                    if (edge.source === centerNodeId) {
-                        otherId = edge.target;
-                    } else if (edge.target === centerNodeId) {
-                        otherId = edge.source;
-                    }
-                    if (otherId) {
-                        var otherNode = this.nodes.find(function(n) { return n.id === otherId; });
-                        if (otherNode) {
-                            // 计算关系强度：共同标签数 + 描述关键词重叠数
-                            var strength = this._computeRelationStrength(centerNode, otherNode, edge);
-                            relatedNodes.push({ node: otherNode, strength: strength, edge: edge });
-                        }
-                    }
-                }
-
-                // 按关系强度排序（强的在前，距离近）
-                relatedNodes.sort(function(a, b) { return b.strength - a.strength; });
-
-                // 径向布局：将节点分布在同心圆环上
-                // 关系强度高的在内圈（半径小），强度低的在外圈（半径大）
-                var baseRadius = 250;   // 最内圈半径
-                var radiusStep = 180;   // 每圈间隔
-                var nodesPerRing = 8;   // 每圈最多节点数
-
-                for (var j = 0; j < relatedNodes.length; j++) {
-                    var item = relatedNodes[j];
-                    // 根据强度决定环号：强度越高环号越小（越靠内）
-                    // strength 1-2 -> ring 0, 3-4 -> ring 1, 5+ -> ring 2
-                    var ringIndex = 0;
-                    if (item.strength <= 2) ringIndex = 0;
-                    else if (item.strength <= 4) ringIndex = 1;
-                    else ringIndex = 2;
-
-                    var ringRadius = baseRadius + ringIndex * radiusStep;
-                    // 在该环内的角度位置
-                    var posInRing = j % nodesPerRing;
-                    var totalInRing = Math.min(nodesPerRing, relatedNodes.length - (ringIndex * nodesPerRing));
-                    if (totalInRing === 0) totalInRing = 1;
-                    var angle = (posInRing / totalInRing) * Math.PI * 2;
-
-                    item.node.x = CENTER_X + Math.cos(angle) * ringRadius;
-                    item.node.y = CENTER_Y + Math.sin(angle) * ringRadius;
-                    // 记录关系强度，用于分批加载排序
-                    item.node._relStrength = item.strength;
-                    item.node._relRing = ringIndex;
-                }
-
-                // 滚动到中心
-                this._scrollToCenter();
-            }
-
-            /**
-             * 计算两个节点之间的关系强度
-             * @returns {number} 强度值（越大越密切）
-             */
-            _computeRelationStrength(nodeA, nodeB, edge) {
-                var strength = 0;
-
-                // 1. 共同标签数量
-                var tagsA = Array.isArray(nodeA.tags) ? nodeA.tags : [];
-                var tagsB = Array.isArray(nodeB.tags) ? nodeB.tags : [];
-                var commonTags = 0;
-                for (var i = 0; i < tagsA.length; i++) {
-                    for (var j = 0; j < tagsB.length; j++) {
-                        if (String(tagsA[i]).trim() === String(tagsB[j]).trim()) {
-                            commonTags++;
-                            break;
-                        }
-                    }
-                }
-                strength += commonTags * 2;
-
-                // 2. 描述关键词重叠数量
-                var descA = (nodeA.desc || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ');
-                var descB = (nodeB.desc || '').toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ');
-                var segsA = descA.split(/\s+/).filter(function(w) { return w.length >= 2; });
-                var segsB = descB.split(/\s+/).filter(function(w) { return w.length >= 2; });
-                var commonWords = 0;
-                for (var k = 0; k < segsA.length; k++) {
-                    if (segsB.indexOf(segsA[k]) >= 0) commonWords++;
-                }
-                strength += commonWords;
-
-                // 3. 有边的关系至少强度 1
-                if (edge) strength += 1;
-
-                // 至少为 1，保证有关系的节点能显示
-                return Math.max(1, strength);
-            }
-
-            /**
-             * 滚动画布到中心节点位置
-             */
-            _scrollToCenter() {
-                var self = this;
-                // 延迟执行，等待 DOM 更新
-                setTimeout(function() {
-                    var container = self.container;
-                    var zoom = self.zoomLevel || 1;
-                    // 中心节点在 (1500, 1000)，滚动到让该点居中
-                    var targetScrollLeft = 1500 - container.clientWidth / 2 / zoom;
-                    var targetScrollTop = 1000 - container.clientHeight / 2 / zoom;
-                    container.scrollLeft = targetScrollLeft;
-                    container.scrollTop = targetScrollTop;
-                }, 50);
-            }
-
-            /**
-             * 分批加载初始化：以中心节点为中心，初始只加载关系最密切的若干节点
-             * 其余节点在滚动/缩放时按需加载
-             */
-            _initRadialBatchLoad(centerNodeId) {
-                // 收集所有与中心节点有关系的节点，按关系强度排序
-                var related = [];
-                for (var i = 0; i < this.edges.length; i++) {
-                    var edge = this.edges[i];
-                    var otherId = null;
-                    if (edge.source === centerNodeId) otherId = edge.target;
-                    else if (edge.target === centerNodeId) otherId = edge.source;
-                    if (otherId) related.push(otherId);
-                }
-
-                // 去重
-                var uniqueRelated = [];
-                var seen = {};
-                for (var j = 0; j < related.length; j++) {
-                    if (!seen[related[j]]) {
-                        seen[related[j]] = true;
-                        uniqueRelated.push(related[j]);
-                    }
-                }
-
-                // 按关系强度排序（已由 _applyRadialLayout 计算并存储在 _relStrength）
-                var self = this;
-                uniqueRelated.sort(function(a, b) {
-                    var nodeA = self.nodes.find(function(n) { return n.id === a; });
-                    var nodeB = self.nodes.find(function(n) { return n.id === b; });
-                    var sA = (nodeA && nodeA._relStrength) || 1;
-                    var sB = (nodeB && nodeB._relStrength) || 1;
-                    return sB - sA;
-                });
-
-                // 保存完整关联列表用于懒加载
-                this._radialAllRelated = uniqueRelated;
-                this._radialLoadedCount = 0;
-
-                // 初始批次：加载前 INITIAL_BATCH 个（关系最密切的）
-                var INITIAL_BATCH = Math.min(8, uniqueRelated.length);
-                this.visibleNodeIds.clear();
-                this.visibleNodeIds.add(centerNodeId);
-                for (var k = 0; k < INITIAL_BATCH; k++) {
-                    this.visibleNodeIds.add(uniqueRelated[k]);
-                }
-                this._radialLoadedCount = INITIAL_BATCH;
-
-                // 绑定懒加载（如果尚未绑定）
-                this._bindRadialLazyLoad();
-            }
-
-            /**
-             * 绑定径向布局的懒加载（滚动/缩放/拖动时触发）
-             */
-            _bindRadialLazyLoad() {
-                if (this._radialLazyLoadBound) return;
-                this._radialLazyLoadBound = true;
-                var self = this;
-                // 监听滚动
-                this.container.addEventListener('scroll', function() {
-                    self._checkRadialLazyLoad();
-                });
-                // 监听缩放（zoom 变化后检查）
-                var origApplyZoom = this.applyZoom.bind(this);
-                this.applyZoom = function() {
-                    origApplyZoom();
-                    setTimeout(function() { self._checkRadialLazyLoad(); }, 50);
-                };
-            }
-
-            /**
-             * 检查径向布局懒加载：根据可视范围加载更多节点
-             */
-            _checkRadialLazyLoad() {
-                if (!this._radialAllRelated || this._radialAllRelated.length === 0) return;
-                if (this._radialLoadedCount >= this._radialAllRelated.length) return; // 已全部加载
-
-                // 每次最多额外加载 BATCH_SIZE 个节点
-                var BATCH_SIZE = 6;
-                var toLoad = Math.min(BATCH_SIZE, this._radialAllRelated.length - this._radialLoadedCount);
-
-                var added = false;
-                for (var i = 0; i < toLoad; i++) {
-                    var nextId = this._radialAllRelated[this._radialLoadedCount];
-                    if (nextId && !this.visibleNodeIds.has(nextId)) {
-                        this.visibleNodeIds.add(nextId);
-                        added = true;
-                    }
-                    this._radialLoadedCount++;
-                }
-
-                if (added) {
-                    this.renderGraph();
-                }
-            }
-
-            // ===== 总关系图谱：分批懒加载 =====
-
-            /**
-             * 加载总关系图谱（从 gg_master_graph）
-             * 分批加载：初始加载中心节点+直接关联，拖动画布时按需加载更多
-             */
-            async loadMasterGraph() {
-                var raw = null;
-                try { raw = await videoDB.loadGraphData('gg_master_graph'); } catch (e) {}
-                if (!raw) {
-                    alert('暂无保存的总关系图谱。\n请先在「生长线」中编辑并保存为总图谱。');
-                    return;
-                }
-                try {
-                    var data = raw;
-                    var masterNodes = data.nodes || [];
-                    var masterEdges = data.edges || [];
-                    if (masterNodes.length === 0) {
-                        alert('总关系图谱中没有节点');
-                        return;
-                    }
-
-                    // 合并到当前图谱的 nodes/edges（不覆盖已有的自定义节点）
-                    var existingNodeIds = new Set(this.nodes.map(function(n) { return n.id; }));
-                    for (var i = 0; i < masterNodes.length; i++) {
-                        if (!existingNodeIds.has(masterNodes[i].id)) {
-                            this.nodes.push(masterNodes[i]);
-                        } else {
-                            // 更已有节点的位置
-                            var exist = this.nodes.find(function(n) { return n.id === masterNodes[i].id; });
-                            if (exist) {
-                                exist.x = masterNodes[i].x;
-                                exist.y = masterNodes[i].y;
-                            }
-                        }
-                    }
-                    var existingEdgeIds = new Set(this.edges.map(function(e) { return e.id; }));
-                    for (var j = 0; j < masterEdges.length; j++) {
-                        if (!existingEdgeIds.has(masterEdges[j].id)) {
-                            this.edges.push(masterEdges[j]);
-                        }
-                    }
-
-                    // 保存总图谱数据到实例，用于懒加载
-                    this._masterNodes = masterNodes;
-                    this._masterEdges = masterEdges;
-                    this._masterLoadedIds = new Set();  // 已加载到画布显示的节点 id
-
-                    // 选择中心节点：优先使用保存的 centerNodeIds，否则取关系最多的节点
-                    var centerIds = (data.centerNodeIds && data.centerNodeIds.length > 0)
-                        ? data.centerNodeIds
-                        : this._selectCenterNodes(masterNodes, masterEdges, Math.min(3, masterNodes.length));
-
-                    // 初始批次：加载中心节点 + 直接关联节点
-                    this._masterInitialBatch(centerIds);
-
-                    // 隐藏「在生长线中编辑」按钮（总图谱模式下不适用）
-                    var editBtn = document.getElementById('edit-in-growth-btn');
-                    if (editBtn) editBtn.style.display = 'none';
-
-                    this.updateNodeList();
-                    this.updateNodeSelects();
-                    this.renderGraph();
-
-                    // 绑定滚动/拖动事件以触发懒加载
-                    this._bindMasterLazyLoad();
-
-                    alert('总关系图谱已加载（共 ' + masterNodes.length + ' 节点）。\n初始显示中心区域，拖动画布可加载更多节点。');
-                } catch (e) {
-                    console.error('加载总关系图谱失败:', e);
-                    alert('加载失败: ' + e.message);
-                }
-            }
-
-            /**
-             * 选择关系最密集的节点作为中心
-             */
-            _selectCenterNodes(nodes, edges, count) {
-                // 计算每个节点的度数
-                var degree = {};
-                for (var i = 0; i < nodes.length; i++) {
-                    degree[nodes[i].id] = 0;
-                }
-                for (var j = 0; j < edges.length; j++) {
-                    degree[edges[j].source] = (degree[edges[j].source] || 0) + 1;
-                    degree[edges[j].target] = (degree[edges[j].target] || 0) + 1;
-                }
-                // 排序取前 count 个
-                var sorted = nodes.map(function(n) { return { id: n.id, deg: degree[n.id] || 0 }; });
-                sorted.sort(function(a, b) { return b.deg - a.deg; });
-                return sorted.slice(0, count).map(function(item) { return item.id; });
-            }
-
-            /**
-             * 初始批次：加载中心节点 + 1 层关联节点
-             */
-            _masterInitialBatch(centerIds) {
-                // 添加中心节点
-                for (var i = 0; i < centerIds.length; i++) {
-                    this._masterLoadedIds.add(centerIds[i]);
-                }
-                // 添加中心节点的直接关联
-                for (var j = 0; j < this._masterEdges.length; j++) {
-                    var e = this._masterEdges[j];
-                    if (centerIds.indexOf(e.source) >= 0) {
-                        this._masterLoadedIds.add(e.target);
-                    } else if (centerIds.indexOf(e.target) >= 0) {
-                        this._masterLoadedIds.add(e.source);
-                    }
-                }
-                // 设置可见节点
-                this.visibleNodeIds.clear();
-                this._masterLoadedIds.forEach(function(id) {
-                    this.visibleNodeIds.add(id);
-                }.bind(this));
-            }
-
-            /**
-             * 绑定画布滚动/拖动事件以触发懒加载
-             */
-            _bindMasterLazyLoad() {
-                if (this._masterLazyLoadBound) return;
-                this._masterLazyLoadBound = true;
-                var self = this;
-                // 监听容器的滚动和拖动结束
-                this.container.addEventListener('scroll', function() {
-                    self._checkMasterLazyLoad();
-                });
-                // 拖动节点或平移后也检查
-                var origEndDrag = this.endDrag.bind(this);
-                this.endDrag = function() {
-                    origEndDrag();
-                    self._checkMasterLazyLoad();
-                };
-            }
-
-            /**
-             * 检查是否需要懒加载更多节点
-             * 根据当前画布可视范围，加载视口附近的节点
-             */
-            _checkMasterLazyLoad() {
-                if (!this._masterNodes || this._masterNodes.length === 0) return;
-                if (this._masterLoadedIds.size >= this._masterNodes.length) return; // 已全部加载
-
-                var container = this.container;
-                var scrollLeft = container.scrollLeft;
-                var scrollTop = container.scrollTop;
-                var viewWidth = container.clientWidth;
-                var viewHeight = container.clientHeight;
-                // 计算可视范围（世界坐标，考虑 zoom）
-                var zoom = this.zoomLevel || 1;
-                var viewMinX = scrollLeft / zoom;
-                var viewMaxX = (scrollLeft + viewWidth) / zoom;
-                var viewMinY = scrollTop / zoom;
-                var viewMaxY = (scrollTop + viewHeight) / zoom;
-                // 扩展范围，提前加载边缘附近
-                var margin = 300;
-                viewMinX -= margin; viewMaxX += margin;
-                viewMinY -= margin; viewMaxY += margin;
-
-                var added = false;
-                for (var i = 0; i < this._masterNodes.length; i++) {
-                    var n = this._masterNodes[i];
-                    if (this._masterLoadedIds.has(n.id)) continue;
-                    // 节点在可视范围内？
-                    if (n.x >= viewMinX && n.x <= viewMaxX && n.y >= viewMinY && n.y <= viewMaxY) {
-                        this._masterLoadedIds.add(n.id);
-                        this.visibleNodeIds.add(n.id);
-                        added = true;
-                    }
-                }
-
-                if (added) {
-                    this.renderGraph();
-                }
-            }
-
-            // ===== 在生长线中编辑 =====
-
-            /**
-             * HTML 转义工具
-             */
-            escapeHtml(str) {
-                if (!str) return '';
-                return String(str)
-                    .replace(/&/g, '&amp;')
-                    .replace(/</g, '&lt;')
-                    .replace(/>/g, '&gt;')
-                    .replace(/"/g, '&quot;')
-                    .replace(/'/g, '&#39;');
-            }
-
-            // ===== 点击连线标签编辑/删除关系 =====
-
-            initEdgeEdit() {
-                var modal = document.getElementById('edge-edit-modal');
-                if (!modal) return;
-                var self = this;
-                var closeBtn = document.getElementById('edge-edit-close');
-                var cancelBtn = document.getElementById('edge-edit-cancel');
-                var saveBtn = document.getElementById('edge-edit-save');
-                var deleteBtn = document.getElementById('edge-edit-delete');
-                var inputEl = document.getElementById('edge-edit-label');
-
-                function close() {
-                    modal.style.display = 'none';
-                    self._editingEdgeId = null;
-                }
-
-                if (closeBtn) closeBtn.addEventListener('click', close);
-                if (cancelBtn) cancelBtn.addEventListener('click', close);
-                modal.addEventListener('click', function (e) {
-                    if (e.target === modal) close();
-                });
-                if (inputEl) inputEl.addEventListener('keydown', function (e) {
-                    if (e.key === 'Enter') {
-                        e.preventDefault();
-                        if (saveBtn) saveBtn.click();
-                    }
-                });
-                if (saveBtn) saveBtn.addEventListener('click', async function () {
-                    if (!inputEl || !self._editingEdgeId) { close(); return; }
-                    var edge = self.edges.find(function (e) { return e.id === self._editingEdgeId; });
-                    if (!edge) { close(); return; }
-                    var newLabel = inputEl.value.trim();
-                    if (!newLabel) {
-                        alert('关系标签不能为空');
-                        return;
-                    }
-                    edge.label = newLabel;
-                    edge.note = newLabel;
-                    await self.saveGraph();
-                    self.renderGraph();
-                    if (self.currentCenterNodeId) self.renderNodeRelations(self.currentCenterNodeId);
-                    close();
-                });
-                if (deleteBtn) deleteBtn.addEventListener('click', async function () {
-                    if (!self._editingEdgeId) return;
-                    var edge = self.edges.find(function (e) { return e.id === self._editingEdgeId; });
-                    if (!confirm('确定要删除这条关系吗？' + (edge && edge.label ? ('\n' + edge.label) : ''))) return;
-                    self.edges = self.edges.filter(function (e) { return e.id !== self._editingEdgeId; });
-                    await self.saveGraph();
-                    self.renderGraph();
-                    if (self.currentCenterNodeId) self.renderNodeRelations(self.currentCenterNodeId);
-                    close();
-                });
-            }
-
-            openEdgeEdit(edgeId) {
-                var modal = document.getElementById('edge-edit-modal');
-                if (!modal) return;
-                var edge = this.edges.find(function (e) { return e.id === edgeId; });
-                if (!edge) return;
-                this._editingEdgeId = edgeId;
-                var sNode = this.nodes.find(n => n.id === edge.source);
-                var tNode = this.nodes.find(n => n.id === edge.target);
-                var info = document.getElementById('edge-edit-info');
-                if (info) {
-                    info.textContent = (sNode ? sNode.title : '?') + '  ↔  ' + (tNode ? tNode.title : '?');
-                    info.title = info.textContent;
-                }
-                var input = document.getElementById('edge-edit-label');
-                if (input) input.value = edge.label || '';
-                modal.style.display = 'block';
-                if (input) input.focus();
-            }
-
-            // ===== 自动扫描关联（共用算法在 scan-core.js，管理员可见） =====
-
-            initAutoScan() {
-                this._scanAddedVisibleIds = [];
-                var scanBtn = document.getElementById('auto-scan-btn');
-                if (scanBtn && this.isDeveloper) scanBtn.style.display = 'inline-block';
-                if (scanBtn) scanBtn.addEventListener('click', () => this.openScanConfig());
-
-                var cfgModal = document.getElementById('scan-config-modal');
-                var cfgClose = document.getElementById('scan-config-close');
-                var cfgCancel = document.getElementById('scan-config-cancel');
-                var scanStart = document.getElementById('scan-start');
-                var resModal = document.getElementById('scan-result-modal');
-                var resClose = document.getElementById('scan-result-close');
-
-                if (cfgClose) cfgClose.addEventListener('click', () => { if (cfgModal) cfgModal.style.display = 'none'; });
-                if (cfgCancel) cfgCancel.addEventListener('click', () => { if (cfgModal) cfgModal.style.display = 'none'; });
-                if (scanStart) scanStart.addEventListener('click', () => {
-                    if (cfgModal) cfgModal.style.display = 'none';
-                    var sameTypeEl = document.getElementById('scan-same-type');
-                    var hopsEl = document.getElementById('scan-hops');
-                    var scoreEl = document.getElementById('scan-min-score');
-                    var topnEl = document.getElementById('scan-topn');
-                    var stopEl = document.getElementById('scan-stopwords');
-                    var config = {
-                        sameTypeOnly: !sameTypeEl || sameTypeEl.value === 'same',
-                        maxHops: hopsEl ? parseInt(hopsEl.value, 10) : 1,
-                        minScore: scoreEl ? parseFloat(scoreEl.value) : 0,
-                        topN: topnEl ? parseInt(topnEl.value, 10) : 50,
-                        stopWords: (stopEl && stopEl.value.trim())
-                            ? stopEl.value.split(/[,，、\s]+/).filter(w => w)
-                            : []
-                    };
-                    // 先让弹窗关闭再执行同步扫描，避免计算阻塞渲染
-                    setTimeout(() => this.runAutoScan(config), 30);
-                });
-                if (resClose) resClose.addEventListener('click', () => { if (resModal) resModal.style.display = 'none'; });
-
-                var adoptSel = document.getElementById('scan-adopt-selected');
-                if (adoptSel) adoptSel.addEventListener('click', () => this.adoptScanCandidates(this._getCheckedScanIds()));
-                var adoptAll = document.getElementById('scan-adopt-all');
-                if (adoptAll) adoptAll.addEventListener('click', () => this.adoptScanCandidates(null));
-                var clearAll = document.getElementById('scan-clear-all');
-                if (clearAll) clearAll.addEventListener('click', () => this.discardScanCandidates(null));
-
-                var barView = document.getElementById('scan-candidate-view');
-                if (barView) barView.addEventListener('click', () => this.openScanResultModal());
-                var barAdopt = document.getElementById('scan-candidate-adopt');
-                if (barAdopt) barAdopt.addEventListener('click', () => this.adoptScanCandidates(null));
-                var barClear = document.getElementById('scan-candidate-clear');
-                if (barClear) barClear.addEventListener('click', () => this.discardScanCandidates(null));
-            }
-
-            /**
-             * 游客模式自动扫描：遍历所有节点执行星形扫描，自动采纳候选关系
-             * 无需用户选择中心节点，直接扫描全部节点对并显示关系
-             */
-            guestAutoScanAll() {
-                if (typeof KBScanCore === 'undefined') return;
-                if (!this.nodes || this.nodes.length < 2) {
-                    alert('节点不足，无法扫描关系（至少需要2个节点）');
-                    return;
-                }
-
-                var config = {
-                    sameTypeOnly: false,
-                    maxHops: 1,
-                    minScore: 0,
-                    topN: 50,
-                    stopWords: []
-                };
-
-                var now = Date.now();
-                var allCandidates = [];
-                var existingPairs = {};
-                for (var e = 0; e < this.edges.length; e++) {
-                    existingPairs[this.edges[e].source + '|' + this.edges[e].target] = true;
-                    existingPairs[this.edges[e].target + '|' + this.edges[e].source] = true;
-                }
-
-                // 遍历每个节点作为中心节点进行扫描
-                for (var i = 0; i < this.nodes.length; i++) {
-                    var centerId = this.nodes[i].id;
-                    var result = KBScanCore.scanRelations(this.nodes, this.edges.concat(allCandidates), centerId, config);
-                    var candidates = result.candidates || [];
-                    for (var j = 0; j < candidates.length; j++) {
-                        var c = candidates[j];
-                        var pairKey = c.source + '|' + c.target;
-                        var pairRev = c.target + '|' + c.source;
-                        if (existingPairs[pairKey] || existingPairs[pairRev]) continue;
-                        allCandidates.push({
-                            id: 'edge_scan_' + now + '_' + allCandidates.length,
-                            source: c.source,
-                            target: c.target,
-                            label: c.label,
-                            _candidate: true,
-                            _scanMeta: {
-                                scannedAt: now,
-                                score: c.score,
-                                centerNodeId: centerId,
-                                commonTags: c.commonTags,
-                                commonWords: c.commonWords
-                            }
-                        });
-                        existingPairs[pairKey] = true;
-                        existingPairs[pairRev] = true;
-                        // 将候选节点显示到画布
-                        if (!this.visibleNodeIds.has(c.source)) this.visibleNodeIds.add(c.source);
-                        if (!this.visibleNodeIds.has(c.target)) this.visibleNodeIds.add(c.target);
-                    }
-                }
-
-                if (allCandidates.length === 0) {
-                    alert('未发现新的候选关系。');
-                    return;
-                }
-
-                // 将候选边加入内存
-                this.edges = this.edges.concat(allCandidates);
-                this._scanAddedVisibleIds = allCandidates.map(function(c) { return c.target; });
-
-                // 为节点安排初始位置（环形布局）
-                var centerX = 500, centerY = 400;
-                for (var k = 0; k < this.nodes.length; k++) {
-                    if (this.visibleNodeIds.has(this.nodes[k].id)) {
-                        var angle = (k / this.nodes.length) * Math.PI * 2;
-                        var radius = 300 + Math.floor(k / 8) * 160;
-                        this.nodes[k].x = centerX + Math.cos(angle) * radius;
-                        this.nodes[k].y = centerY + Math.sin(angle) * radius;
-                    }
-                }
-
-                this.renderGraph();
-                this._updateScanCandidateBar();
-                this.openScanResultModal();
-            }
-
-            openScanConfig() {
-                if (!this.currentCenterNodeId) {
-                    alert('请先点击左侧节点查看其关系图谱，再进行自动扫描');
-                    return;
-                }
-                var cfgModal = document.getElementById('scan-config-modal');
-                if (cfgModal) cfgModal.style.display = 'block';
-            }
-
-            runAutoScan(config) {
-                var centerId = this.currentCenterNodeId;
-                if (!centerId || typeof KBScanCore === 'undefined') return;
-                var centerNode = this.nodes.find(n => n.id === centerId);
-                if (!centerNode) return;
-
-                var result = KBScanCore.scanRelations(this.nodes, this.edges, centerId, config);
-                var candidates = result.candidates || [];
-                var infoEl = document.getElementById('scan-result-info');
-                if (infoEl) infoEl.textContent = result.scopeFallback
-                    ? '注：当前节点在设定跳数内无其他节点，已按全部节点扫描'
-                    : '';
-
-                if (candidates.length === 0) {
-                    this._updateScanCandidateBar();
-                    alert('未发现「' + (centerNode.title || '当前节点') + '」的新候选关系（已有关系已自动跳过）' +
-                        (result.scopeFallback ? '\n（已按全部节点扫描）' : ''));
-                    return;
-                }
-
-                // 候选边加入内存（不落盘），并把候选对端显示到画布
-                var now = Date.now();
-                this._scanAddedVisibleIds = [];
-                var newlyVisible = [];
-                for (var i = 0; i < candidates.length; i++) {
-                    var c = candidates[i];
-                    this.edges.push({
-                        id: 'edge_scan_' + now + '_' + i,
-                        source: c.source,
-                        target: c.target,
-                        label: c.label,
-                        _candidate: true,
-                        _scanMeta: {
-                            scannedAt: now,
-                            score: c.score,
-                            centerNodeId: centerId,
-                            commonTags: c.commonTags,
-                            commonWords: c.commonWords
-                        }
-                    });
-                    if (!this.visibleNodeIds.has(c.target)) {
-                        this.visibleNodeIds.add(c.target);
-                        this._scanAddedVisibleIds.push(c.target);
-                        newlyVisible.push(c.target);
-                    }
-                }
-
-                // 为本次新显示的候选节点安排环绕当前节点的位置（仅候选期；采纳后可重新点击节点布局）
-                for (var k = 0; k < newlyVisible.length; k++) {
-                    var nv = this.nodes.find(n => n.id === newlyVisible[k]);
-                    if (nv) {
-                        var angle = (k / Math.max(1, newlyVisible.length)) * Math.PI * 2;
-                        var radius = 650 + Math.floor(k / 8) * 160;
-                        nv.x = centerNode.x + Math.cos(angle) * radius;
-                        nv.y = centerNode.y + Math.sin(angle) * radius;
-                    }
-                }
-
-                this.renderGraph();
-                this.renderNodeRelations(centerId);
-                this._updateScanCandidateBar();
-                this.openScanResultModal();
-            }
-
-            _getCheckedScanIds() {
-                var ids = [];
-                var list = document.getElementById('scan-result-list');
-                if (!list) return ids;
-                list.querySelectorAll('.scan-row-check:checked').forEach(function (check) {
-                    var id = check.getAttribute('data-edge-id');
-                    if (id) ids.push(id);
-                });
-                return ids;
-            }
-
-            openScanResultModal() {
-                var resModal = document.getElementById('scan-result-modal');
-                if (!resModal) return;
-                this._renderScanResultList();
-                resModal.style.display = 'block';
-            }
-
-            _refreshScanResultModal() {
-                var resModal = document.getElementById('scan-result-modal');
-                if (!resModal || resModal.style.display === 'none') return;
-                if (this._countScanCandidates() === 0) {
-                    resModal.style.display = 'none';
-                    return;
-                }
-                this._renderScanResultList();
-            }
-
-            _renderScanResultList() {
-                var list = document.getElementById('scan-result-list');
-                if (!list) return;
-                var self = this;
-                list.innerHTML = '';
-                var candEdges = this.edges.filter(e => e._candidate)
-                    .sort((a, b) => ((b._scanMeta && b._scanMeta.score) || 0) - ((a._scanMeta && a._scanMeta.score) || 0));
-                candEdges.forEach(function (edge) {
-                    var sNode = self.nodes.find(n => n.id === edge.source);
-                    var tNode = self.nodes.find(n => n.id === edge.target);
-                    var meta = edge._scanMeta || {};
-                    var metaText = '权重 ' + (meta.score !== undefined ? meta.score : '-');
-                    if (meta.commonTags && meta.commonTags.length > 0) {
-                        metaText += ' · 共同标签: ' + meta.commonTags.slice(0, 3).join('、');
-                    } else if (meta.commonWords && meta.commonWords.length > 0) {
-                        metaText += ' · 共同词: ' + meta.commonWords.slice(0, 5).join('、');
-                    }
-
-                    var row = document.createElement('div');
-                    row.className = 'scan-row';
-
-                    var check = document.createElement('input');
-                    check.type = 'checkbox';
-                    check.className = 'scan-row-check';
-                    check.checked = true;
-                    check.setAttribute('data-edge-id', edge.id);
-
-                    var main = document.createElement('div');
-                    main.className = 'scan-row-main';
-                    var titles = document.createElement('div');
-                    titles.className = 'scan-row-titles';
-                    titles.textContent = (sNode ? sNode.title : '?') + '  ↔  ' + (tNode ? tNode.title : '?');
-                    titles.title = titles.textContent;
-                    var metaEl = document.createElement('div');
-                    metaEl.className = 'scan-row-meta';
-                    metaEl.textContent = metaText;
-                    main.appendChild(titles);
-                    main.appendChild(metaEl);
-
-                    var discardBtn = document.createElement('button');
-                    discardBtn.type = 'button';
-                    discardBtn.className = 'btn btn-sm btn-secondary';
-                    discardBtn.style.cssText = 'color:#ef4444;padding:2px 8px;font-size:11px;flex-shrink:0;';
-                    discardBtn.textContent = '丢弃';
-                    discardBtn.addEventListener('click', function () {
-                        self.discardScanCandidates([edge.id]);
-                        self._refreshScanResultModal();
-                    });
-
-                    row.appendChild(check);
-                    row.appendChild(main);
-                    row.appendChild(discardBtn);
-                    list.appendChild(row);
-                });
-                var countEl = document.getElementById('scan-result-count');
-                if (countEl) countEl.textContent = '共 ' + candEdges.length + ' 条候选';
-            }
-
-            _countScanCandidates() {
-                return this.edges.filter(e => e._candidate).length;
-            }
-
-            _updateScanCandidateBar() {
-                var bar = document.getElementById('scan-candidate-bar');
-                if (!bar) return;
-                var count = this._countScanCandidates();
-                if (count > 0) {
-                    bar.style.display = 'flex';
-                    var countEl = document.getElementById('scan-candidate-count');
-                    if (countEl) countEl.textContent = count;
-                } else {
-                    bar.style.display = 'none';
-                }
-            }
-
-            adoptScanCandidates(edgeIds) {
-                if (edgeIds && edgeIds.length === 0) {
-                    alert('请先勾选要采纳的候选');
-                    return;
-                }
-                var idSet = edgeIds ? new Set(edgeIds) : null;
-                var count = 0;
-                this.edges.forEach(function (e) {
-                    if (e._candidate && (!idSet || idSet.has(e.id))) {
-                        delete e._candidate;
-                        if (e._scanMeta) e._scanMeta.adoptedAt = Date.now();
-                        count++;
-                    }
-                });
-                if (count > 0) {
-                    // 采纳后随关系图谱正常保存（relationsGraph + IndexedDB），可在面板中编辑
-                    this.saveGraph().catch(function(e) { console.warn('保存图谱失败', e); });
-                    this._scanAddedVisibleIds = [];
-                    this.renderGraph();
-                    if (this.currentCenterNodeId) this.renderNodeRelations(this.currentCenterNodeId);
-                    this._updateScanCandidateBar();
-                    this._refreshScanResultModal();
-                }
-            }
-
-            discardScanCandidates(edgeIds) {
-                var self = this;
-                var idSet = edgeIds ? new Set(edgeIds) : null;
-                var before = this.edges.length;
-                this.edges = this.edges.filter(function (e) {
-                    return !(e._candidate && (!idSet || idSet.has(e.id)));
-                });
-                var removed = before - this.edges.length;
-                if (removed > 0) {
-                    // 移除仅因扫描而显示、且现已无任何边的节点（候选不落盘，无需保存）
-                    var stillHasEdge = {};
-                    this.edges.forEach(function (e) {
-                        stillHasEdge[e.source] = true;
-                        stillHasEdge[e.target] = true;
-                    });
-                    this._scanAddedVisibleIds = (this._scanAddedVisibleIds || []).filter(function (id) {
-                        if (stillHasEdge[id]) return true;
-                        self.visibleNodeIds.delete(id);
-                        return false;
-                    });
-                    this.renderGraph();
-                    if (this.currentCenterNodeId) this.renderNodeRelations(this.currentCenterNodeId);
-                    this._updateScanCandidateBar();
-                    this._refreshScanResultModal();
-                }
-            }
-
-            /**
-             * 渲染当前节点的关系面板
-             */
-            renderNodeRelations(nodeId) {
-                if (!this.nodeRelationsPanel || !this.nodeRelationsList) return;
-                if (!nodeId) {
-                    this.nodeRelationsPanel.style.display = 'none';
-                    return;
-                }
-                var self = this;
-                var relatedEdges = this.edges.filter(function(e) {
-                    return e.source === nodeId || e.target === nodeId;
-                });
-
-                if (relatedEdges.length === 0) {
-                    this.nodeRelationsPanel.style.display = '';
-                    this.nodeRelationsList.innerHTML = '<div style="font-size:12px;color:var(--text-muted);padding:8px 0;">该节点暂无关系，点击「从此节点添加」创建</div>';
-                } else {
-                    this.nodeRelationsPanel.style.display = '';
-                    var html = '';
-                    relatedEdges.forEach(function(e) {
-                        var otherId = e.source === nodeId ? e.target : e.source;
-                        var otherNode = self.nodes.find(function(n) { return n.id === otherId; });
-                        var otherTitle = otherNode ? (otherNode.title || otherNode.id) : otherId;
-                        var relText = e.label || e.note || '';
-                        html += '<div class="node-relation-item" style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--border-color);font-size:12px;">' +
-                            '<span style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="' + self.escapeHtml(otherTitle) + '">' + self.escapeHtml(otherTitle) + '</span>' +
-                            '<input type="text" class="rel-edit-input" value="' + self.escapeHtml(relText) + '" data-edge-id="' + e.id + '" style="flex:1;min-width:60px;max-width:120px;font-size:11px;padding:2px 4px;border:1px solid var(--border-color);border-radius:3px;background:var(--bg-primary);color:var(--text-primary);">' +
-                            '<button type="button" class="btn btn-sm btn-secondary rel-edit-btn" data-edge-id="' + e.id + '" style="padding:1px 6px;font-size:10px;">保存</button>' +
-                            '<button type="button" class="btn btn-sm btn-secondary rel-delete-btn" data-edge-id="' + e.id + '" style="padding:1px 6px;font-size:10px;color:var(--danger-color,#ef4444);">删除</button>' +
-                            '</div>';
-                    });
-                    this.nodeRelationsList.innerHTML = html;
-
-                    // 编辑保存
-                    this.nodeRelationsList.querySelectorAll('.rel-edit-btn').forEach(function(btn) {
-                        btn.addEventListener('click', async function() {
-                            var edgeId = btn.dataset.edgeId;
-                            var input = self.nodeRelationsList.querySelector('.rel-edit-input[data-edge-id="' + edgeId + '"]');
-                            if (!input) return;
-                            var newLabel = input.value.trim();
-                            var edge = self.edges.find(function(e) { return e.id === edgeId; });
-                            if (!edge) return;
-                            edge.label = newLabel;
-                            edge.note = newLabel;
-                            await self.saveGraph();
-                            self.renderGraph();
-                        });
-                    });
-                    // 回车保存
-                    this.nodeRelationsList.querySelectorAll('.rel-edit-input').forEach(function(input) {
-                        input.addEventListener('keydown', function(ev) {
-                            if (ev.key === 'Enter') {
-                                ev.preventDefault();
-                                var edgeId = input.dataset.edgeId;
-                                var btn = self.nodeRelationsList.querySelector('.rel-edit-btn[data-edge-id="' + edgeId + '"]');
-                                if (btn) btn.click();
-                            }
-                        });
-                    });
-                    // 删除
-                    this.nodeRelationsList.querySelectorAll('.rel-delete-btn').forEach(function(btn) {
-                        btn.addEventListener('click', async function() {
-                            var edgeId = btn.dataset.edgeId;
-                            self.edges = self.edges.filter(function(e) { return e.id !== edgeId; });
-                            await self.saveGraph();
-                            self.renderGraph();
-                            self.renderNodeRelations(nodeId);
-                        });
-                    });
-                }
-                this._updateScanCandidateBar();
-            }
-
-            /**
-             * 将当前以中心节点为视角的关系图谱导出到生长线编辑
-             */
-            async editInGrowthGraph() {
-                if (!this.currentCenterNodeId) {
-                    alert('请先点击左侧节点查看其关系图谱');
-                    return;
-                }
-                var centerId = this.currentCenterNodeId;
-                // 根据 URL 判断内容类型的辅助函数（与首页 detectContentType 逻辑一致）
-                function detectType(node) {
-                    if (node.type) return node.type;
-                    var url = (node.url || '').toLowerCase();
-                    if (url.indexOf('/read/') >= 0 || url.indexOf('/cv') >= 0 ||
-                        url.indexOf('medium.com') >= 0 || url.indexOf('zhihu.com') >= 0 ||
-                        url.indexOf('/opus/') >= 0) return 'article';
-                    if (url.indexOf('/video/') >= 0 || url.indexOf('/watch') >= 0 ||
-                        url.indexOf('bilibili.com/video') >= 0 || url.indexOf('youtube.com') >= 0 ||
-                        url.indexOf('youtu.be') >= 0) return 'video';
-                    return 'video';
-                }
-
-                // ===== 导出当前可见子图（visibleNodeIds 内的节点 + 它们之间的边）=====
-                var visibleNodes = this.nodes.filter(function(n) {
-                    return this.visibleNodeIds.has(n.id);
-                }.bind(this));
-
-                // 确保中心节点在可见集合中
-                if (visibleNodes.length === 0) {
-                    var centerNode = this.nodes.find(function(n) { return n.id === centerId; });
-                    if (centerNode) visibleNodes = [centerNode];
-                }
-
-                var visibleEdges = this.edges.filter(function(e) {
-                    return this.visibleNodeIds.has(e.source) && this.visibleNodeIds.has(e.target);
-                }.bind(this));
-
-                // 为每个节点确定最终类型
-                var nodeTypeMap = {};
-                visibleNodes.forEach(function(n) {
-                    nodeTypeMap[n.id] = detectType(n);
-                });
-
-                // 保存到 gg_node_graph_<nodeId>（始终覆盖保存，保证所见即所得）
-                var data = {
-                    centerNodeId: centerId,
-                    nodes: visibleNodes.map(function(n) {
-                        return {
-                            id: n.id,
-                            title: n.title,
-                            note: n.desc || '',
-                            color: '#3b82f6',
-                            x: n.x,
-                            y: n.y,
-                            width: 180,
-                            height: 64,
-                            parentIds: [],
-                            childIds: [],
-                            createdAt: Date.now(),
-                            _type: nodeTypeMap[n.id] || 'video',
-                            _url: n.url || '',
-                            _desc: n.desc || '',
-                            _tags: n.tags || [],
-                            _addDate: n.addDate || Date.now()
-                        };
-                    }),
-                    edges: visibleEdges.map(function(e) {
-                        return {
-                            id: e.id,
-                            source: e.source,
-                            target: e.target,
-                            note: e.label || e.note || '',
-                            color: '#6366f1',
-                            createdAt: Date.now()
-                        };
-                    }),
-                    savedAt: Date.now()
-                };
-
-                // 始终覆盖保存（不再「已存在则不写」），保证所见即所得
-                var key = 'gg_node_graph_' + centerId;
-                try {
-                    await videoDB.saveGraphData(key, data);
-                } catch (e) {
-                    console.warn('[editInGrowthGraph] 保存节点图谱到 IndexedDB 失败:', e);
-                }
-
-                // 跳转到生长线，带 URL 参数（必须在 IndexedDB 写入完成后跳转）
-                window.location.href = 'growth-graph.html?source=node&nodeId=' + encodeURIComponent(centerId);
-            }
-
-            zoomIn() {
-                this.setZoom(this.zoomLevel * 1.2);
-            }
-
-            zoomOut() {
-                this.setZoom(this.zoomLevel / 1.2);
-            }
-
-            resetZoom() {
-                this.setZoom(1);
-            }
-
-            setZoom(level) {
-                this.zoomLevel = Math.max(0.3, Math.min(3, level));
-                this.applyZoom();
-            }
-
-            applyZoom() {
-                this.graphContent.style.zoom = this.zoomLevel;
-                var display = document.getElementById('zoom-level-display');
-                if (display) display.textContent = Math.round(this.zoomLevel * 100) + '%';
-                this.renderEdges();
-            }
-
-            addCustomNode() {
-                if (!this.isDeveloper) return;
-
-                const sourceType = document.getElementById('node-source-type')?.value || 'existing';
-
-                if (sourceType === 'existing') {
-                    const nodeSelect = document.getElementById('node-select');
-                    const selectedId = nodeSelect?.value;
-                    if (!selectedId) return;
-
-                    const selectedOption = nodeSelect?.options[nodeSelect?.selectedIndex];
-                    const title = selectedOption?.dataset.title || '';
-                    const type = selectedOption?.dataset.type || 'video';
-                    const url = selectedOption?.dataset.url || '';
-                    const desc = selectedOption?.dataset.desc || '';
-                    const tagsStr = selectedOption?.dataset.tags || '';
-                    const tags = tagsStr ? tagsStr.split(',').filter(t => t) : [];
-
-                    const newNode = {
-                        id: selectedId,
-                        title,
-                        type,
-                        url,
-                        desc,
-                        tags,
-                        x: 100 + Math.random() * 400,
-                        y: 100 + Math.random() * 300
-                    };
-
-                    // 检查是否已存在
-                    if (!this.nodes.find(n => n.id === newNode.id)) {
-                        this.nodes.push(newNode);
-                    }
-                    this.visibleNodeIds.add(newNode.id);
-                    this.updateNodeList();
-                    this.updateNodeSelects();
-                    this.renderGraph();
-                } else {
-                    const title = document.getElementById('node-title')?.value?.trim();
-                    const type = document.getElementById('node-type')?.value || 'video';
-                    const url = document.getElementById('node-url')?.value?.trim() || '';
-
-                    if (!title) return;
-
-                    const newNode = {
-                        id: `custom_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-                        title,
-                        type,
-                        url,
-                        desc: '',
-                        tags: [],
-                        x: 100 + Math.random() * 400,
-                        y: 100 + Math.random() * 300,
-                        isCustom: true
-                    };
-
-                    this.nodes.push(newNode);
-                    this.visibleNodeIds.add(newNode.id);
-                    this.updateNodeList();
-                    this.updateNodeSelects();
-                    this.renderGraph();
-                }
-
-                this.nodeModal.style.display = 'none';
-                this.nodeForm?.reset();
-            }
-
-            removeNode(nodeId) {
-                const node = this.nodes.find(n => n.id === nodeId);
-                const msg = node?.isCustom
-                    ? `确定要删除自定义节点「${node.title}」及其所有关联吗？`
-                    : `确定要删除节点「${node.title}」及其所有关联吗？`;
-                if (!confirm(msg)) return;
-
-                this.nodes = this.nodes.filter(n => n.id !== nodeId);
-                this.edges = this.edges.filter(e => e.source !== nodeId && e.target !== nodeId);
-                this.updateNodeList();
-                this.updateNodeSelects();
-                this.renderGraph();
-            }
-
-            // 自动扫描已重构：手动触发 + 候选预览确认，入口在 growth-graph.html（开发者模式「自动扫描关联」）
-            addRelation() {
-                const sourceId = this.sourceNodeSelect.value;
-                const targetId = this.targetNodeSelect.value;
-                const label = this.relationLabelInput.value;
-                
-                if (!sourceId || !targetId || !label) return;
-                
-                this.edges.push({
-                    id: 'edge_' + Date.now(),
-                    source: sourceId,
-                    target: targetId,
-                    label: label
-                });
-                
-                // 将涉及的两个节点设为可见
-                this.visibleNodeIds.add(sourceId);
-                this.visibleNodeIds.add(targetId);
-                
-                this.relationModal.style.display = 'none';
-                this.relationForm.reset();
-                this.renderGraph();
-                this.renderNodeRelations(sourceId);
-
-                // 自动保存到 IndexedDB，确保手动添加的关系立即持久化
-                this._saveEdgesToIndexedDB();
-            }
-
-            renderGraph() {
-                // 清空容器
-                const existingNodes = this.graphContent.querySelectorAll('.node');
-                existingNodes.forEach(node => node.remove());
-                
-                const existingEdges = this.graphContent.querySelectorAll('.edge, .edge-label');
-                existingEdges.forEach(edge => edge.remove());
-                
-                // 获取空状态提示元素
-                const emptyHint = document.getElementById('graph-empty-hint');
-                
-                // 如果没有可见节点，显示提示
-                if (this.visibleNodeIds.size === 0) {
-                    if (emptyHint) emptyHint.classList.remove('hidden');
-                    return;
-                }
-                if (emptyHint) emptyHint.classList.add('hidden');
-                
-                // 仅渲染可见节点（同时满足模式过滤）
-                var filtered = this.getFilteredNodes().filter(n => this.visibleNodeIds.has(n.id));
-                filtered.forEach(node => {
-                    this.addNodeToGraph(node);
-                });
-                
-                // 渲染可见节点之间的边
-                this.renderEdges();
-            }
-
-            renderEdges() {
-                // 清空现有边
-                const existingEdges = this.graphContent.querySelectorAll('.edge, .edge-label');
-                existingEdges.forEach(edge => edge.remove());
-                
-                // 根据模式过滤边
-                var filteredEdges = this.getFilteredEdges();
-
-                // 渲染新边（仅渲染两端节点均可见的边）
-                filteredEdges.forEach(edge => {
-                    if (!this.visibleNodeIds.has(edge.source) || !this.visibleNodeIds.has(edge.target)) return;
-                    
-                    const sourceNode = this.nodes.find(n => n.id === edge.source);
-                    const targetNode = this.nodes.find(n => n.id === edge.target);
-                    
-                    if (!sourceNode || !targetNode) return;
-                    
-                    const sourceEl = this.graphContent.querySelector(`.node[data-node-id="${edge.source}"]`);
-                    const targetEl = this.graphContent.querySelector(`.node[data-node-id="${edge.target}"]`);
-                    
-                    if (!sourceEl || !targetEl) return;
-                    
-                    // 使用逻辑坐标计算边位置（zoom 由 graphContent 的 zoom 属性统一处理）
-                    var sourceX = sourceNode.x + sourceEl.offsetWidth / 2;
-                    var sourceY = sourceNode.y + sourceEl.offsetHeight / 2;
-                    var targetX = targetNode.x + targetEl.offsetWidth / 2;
-                    var targetY = targetNode.y + targetEl.offsetHeight / 2;
-                    
-                    // 创建边（候选扫描边：琥珀色虚线；线粗随权重 2~5px）
-                    const edgeEl = document.createElement('div');
-                    edgeEl.className = 'edge' + (edge._candidate ? ' edge-candidate' : '');
-
-                    const length = Math.sqrt(Math.pow(targetX - sourceX, 2) + Math.pow(targetY - sourceY, 2));
-                    const angle = Math.atan2(targetY - sourceY, targetX - sourceX) * 180 / Math.PI;
-
-                    edgeEl.style.width = `${length}px`;
-                    edgeEl.style.left = `${sourceX}px`;
-                    edgeEl.style.top = `${sourceY}px`;
-                    edgeEl.style.transform = `rotate(${angle}deg)`;
-                    if (edge._scanMeta && typeof edge._scanMeta.score === 'number') {
-                        edgeEl.style.height = Math.min(5, 2 + Math.floor(edge._scanMeta.score / 3)) + 'px';
-                    }
-                    
-                    this.graphContent.appendChild(edgeEl);
-                    
-                    // 创建边标签（点击可编辑/删除该关系）
-                    const labelEl = document.createElement('div');
-                    labelEl.className = 'edge-label';
-                    labelEl.textContent = edge.label;
-                    labelEl.title = '点击编辑/删除此关系';
-                    labelEl.addEventListener('click', (e) => {
-                        e.stopPropagation();
-                        this.openEdgeEdit(edge.id);
-                    });
-                    
-                    var labelX = sourceX + (targetX - sourceX) / 2;
-                    var labelY = sourceY + (targetY - sourceY) / 2;
-                    
-                    labelEl.style.left = `${labelX}px`;
-                    labelEl.style.top = `${labelY}px`;
-                    labelEl.style.transform = 'translate(-50%, -50%)';
-                    
-                    this.graphContent.appendChild(labelEl);
-                });
-            }
-
-            async saveGraph() {
-                const graphData = {
-                    nodes: this.nodes.map(n => ({
-                        id: n.id,
-                        title: n.title,
-                        type: n.type,
-                        url: n.url || '',
-                        desc: n.desc || '',
-                        tags: n.tags || [],
-                        x: n.x,
-                        y: n.y,
-                        isCustom: n.isCustom || false
-                    })),
-                    edges: this.edges.filter(e => !e._candidate)
-                };
-                try {
-                    await videoDB.saveGraphData('relationsGraph', graphData);
-                } catch (e) {
-                    console.warn('[saveGraph] 保存图谱到 IndexedDB 失败:', e);
-                }
-
-                // ===== 关键：将手动添加的关系持久化到 IndexedDB =====
-                // 这样即使代码更新导致 localStorage 被清理，关系数据也不会丢失
-                this._saveEdgesToIndexedDB();
-            }
-
-            /**
-             * 将边数据保存到 IndexedDB（作为代码更新后的持久化备份）
-             */
-            async _saveEdgesToIndexedDB() {
-                try {
-                    if (typeof videoDB !== 'undefined' && videoDB && videoDB.saveRelationsEdges) {
-                        await videoDB.saveRelationsEdges(this.edges.filter(e => !e._candidate));
-                    }
-                } catch (e) {
-                    console.warn('保存关系到 IndexedDB 失败:', e);
-                }
-            }
-
-            /**
-             * 从 IndexedDB 加载持久化的关系数据
-             */
-            async _loadEdgesFromIndexedDB() {
-                try {
-                    if (typeof videoDB !== 'undefined' && videoDB && videoDB.loadRelationsEdges) {
-                        return await videoDB.loadRelationsEdges();
-                    }
-                } catch (e) {
-                    console.warn('从 IndexedDB 加载关系失败:', e);
-                }
-                return [];
-            }
-
-            async loadSavedGraph() {
-                var savedGraph = null;
-                try { savedGraph = await videoDB.loadGraphData('relationsGraph'); } catch (e) {}
-                if (savedGraph) {
-                    try {
-                        const graphData = savedGraph;
-                        // 合并保存的节点位置和当前数据库节点
-                        const savedNodes = graphData.nodes || [];
-                        const savedNodeMap = {};
-                        savedNodes.forEach(n => { savedNodeMap[n.id] = n; });
-
-                        this.nodes.forEach(node => {
-                            const saved = savedNodeMap[node.id];
-                            if (saved) {
-                                node.x = saved.x;
-                                node.y = saved.y;
-                            }
-                        });
-
-                        // 恢复自定义节点（数据库中没有的）
-                        savedNodes.forEach(saved => {
-                            if (saved.isCustom && !this.nodes.find(n => n.id === saved.id)) {
-                                this.nodes.push({ ...saved });
-                            }
-                        });
-
-                        this.edges = graphData.edges || [];
-                        this.updateNodeList();
-                        this.updateNodeSelects();
-                        this.renderGraph();
-                    } catch (error) {
-                        console.error('加载图谱失败:', error);
-                    }
-                }
-            }
-
-            /**
-             * 从 IndexedDB 恢复持久化的关系（在 loadSavedGraph 之后调用，作为双保险）
-             */
-            async restoreEdgesFromIndexedDB() {
-                var dbEdges = await this._loadEdgesFromIndexedDB();
-                if (!dbEdges || dbEdges.length === 0) return;
-
-                // 获取当前所有有效的节点 ID
-                var validNodeIds = new Set(this.nodes.map(function(n) { return n.id; }));
-
-                // 过滤出两端节点都存在的边，避免孤立的无效关系
-                var validEdges = dbEdges.filter(function(e) {
-                    return validNodeIds.has(e.source) && validNodeIds.has(e.target);
-                });
-
-                if (validEdges.length === 0) return;
-
-                // 合并策略：以现有 edges 为基础，补充 IndexedDB 中有但本地没有的边
-                var existingPairs = new Set();
-                for (var i = 0; i < this.edges.length; i++) {
-                    var e = this.edges[i];
-                    existingPairs.add(e.source + '|' + e.target);
-                    existingPairs.add(e.target + '|' + e.source);
-                }
-
-                var addedCount = 0;
-                for (var j = 0; j < validEdges.length; j++) {
-                    var ve = validEdges[j];
-                    var pair = ve.source + '|' + ve.target;
-                    var pairRev = ve.target + '|' + ve.source;
-                    if (!existingPairs.has(pair) && !existingPairs.has(pairRev)) {
-                        this.edges.push({
-                            id: ve.id || ('edge_db_' + Date.now() + '_' + j),
-                            source: ve.source,
-                            target: ve.target,
-                            label: ve.label || ve.note || ''
-                        });
-                        existingPairs.add(pair);
-                        addedCount++;
-                    }
-                }
-
-                if (addedCount > 0) {
-                    console.log('[restoreEdgesFromIndexedDB] 从 IndexedDB 恢复了 ' + addedCount + ' 条关系');
-                    this.updateNodeList();
-                    this.updateNodeSelects();
-                    this.renderGraph();
-                }
-            }
-        }
-
-        // 初始化关系图谱
-        document.addEventListener('DOMContentLoaded', async () => {
-            try {
-                const graph = new RelationsGraph();
-            } catch (error) {
-                console.error('初始化关系图谱失败:', error);
-            }
-        });
-    </script>
+    <script src="models.js" defer></script>
+    <script src="db.js" defer></script>
+    <script src="core.js" defer></script>
+    <script src="scan-core.js" defer></script>
+    <script src="graph-tools.js" defer></script>
+    <script src="semantic.js" defer></script>
+    <script src="relations-app.js" defer></script>
+    <script src="sync.js" defer></script>
+    
+    
 </body>
 </html>
