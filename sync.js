@@ -654,7 +654,220 @@
         return newCommit.sha;
     }
 
+    // ---------- 维护模式 ----------
+
+    var MAINT_PATH = 'maintenance.json';
+    var DEFAULT_MAINT_MSG = '该网站正在维护，请稍等，或联系 B 站「比翼苍穹」';
+
+    /**
+     * 开关维护模式：写仓库根目录 maintenance.json（几十字节）。
+     * 访客端 index.html 的内联脚本会在渲染前拉这个文件，命中就直接铺维护遮罩，
+     * 不用等 1MB 的 data.json，所以开关能秒级生效。
+     * 管理员（本机已开开发者模式）不受影响，不会被自己关在维护页外。
+     */
+    async function setMaintenance(enabled, message) {
+        var cfg = getConfig();
+        if (!cfg.token) throw new Error('尚未配置 GitHub Token，无法切换维护模式');
+
+        var data = {
+            enabled: !!enabled,
+            message: message || DEFAULT_MAINT_MSG,
+            updatedAt: Date.now()
+        };
+        var api = 'https://api.github.com/repos/' + cfg.repo + '/contents/' + MAINT_PATH;
+        var sha = null;
+        try {
+            var metaRes = await fetch(api + '?ref=' + encodeURIComponent(cfg.branch), {
+                headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json' },
+                cache: 'no-store'
+            });
+            if (metaRes.ok) {
+                var meta = await metaRes.json();
+                sha = meta && meta.sha ? meta.sha : null;
+            }
+        } catch (e) { /* 文件可能还不存在 */ }
+
+        var body = {
+            message: (enabled ? 'chore: 开启维护模式' : 'chore: 关闭维护模式'),
+            content: encodeBase64Utf8(JSON.stringify(data)),
+            branch: cfg.branch
+        };
+        if (sha) body.sha = sha;
+
+        var res = await fetch(api, {
+            method: 'PUT',
+            headers: {
+                'Authorization': 'Bearer ' + cfg.token,
+                'Accept': 'application/vnd.github+json',
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+            var detail = '';
+            try { var j = await res.json(); detail = (j && j.message) ? j.message : ''; } catch (e) {}
+            throw new Error('维护模式写入失败：HTTP ' + res.status + (detail ? ' - ' + detail : ''));
+        }
+
+        try { localStorage.setItem('kbMaintenance', JSON.stringify(data)); } catch (e) {}
+        log(enabled ? '已开启维护模式（普通访客只看到维护提示）' : '已关闭维护模式');
+        return data;
+    }
+
+    async function getMaintenance() {
+        var cfg = getConfig();
+        try {
+            var res = await fetch('https://api.github.com/repos/' + cfg.repo + '/contents/' + MAINT_PATH +
+                '?ref=' + encodeURIComponent(cfg.branch), {
+                headers: { 'Accept': 'application/vnd.github+json' },
+                cache: 'no-store'
+            });
+            if (!res.ok) return { enabled: false };
+            var j = await res.json();
+            var text = decodeBase64Utf8(String(j.content || '').replace(/\n/g, ''));
+            var parsed = JSON.parse(text);
+            return parsed && typeof parsed.enabled !== 'undefined' ? parsed : { enabled: false };
+        } catch (e) {
+            return { enabled: false };
+        }
+    }
+
     // ---------- 发布 ----------
+
+    /**
+     * 合并发布：线上已有的内容一律保留，同一条以本地为准。
+     * 起因：多台设备各自发布时整包覆盖，出现过 1030 → 1026 → 1055 的来回回退，
+     * 刚加的内容会被另一台设备的旧数据冲掉。
+     * opts.fullReplace = true 时才整包覆盖（明确要删东西的场景）。
+     */
+    async function mergeRemotePayload(payload, cfg, opts) {
+        opts = opts || {};
+        if (opts.fullReplace) return payload;
+        var remote = null;
+        try {
+            var fetched = await fetchRemote(cfg, { timeout: 30000 });
+            remote = fetched && fetched.payload;
+        } catch (e) {
+            log('合并前读取线上数据失败，本次按本地数据发布：' + e.message);
+            return payload;
+        }
+        if (!remote || !Array.isArray(remote.videos) || !remote.videos.length) return payload;
+
+        var added = { videos: 0, edges: 0, categories: 0, graph: 0 };
+
+        // 1) 内容：按 id 取并集，本地同 id 的优先（本机改过）
+        var seenVideo = {};
+        payload.videos.forEach(function (v) { if (v && v.id) seenVideo[String(v.id)] = true; });
+        remote.videos.forEach(function (v) {
+            if (!v || !v.id) return;
+            var id = String(v.id);
+            if (seenVideo[id]) return;
+            seenVideo[id] = true;
+            payload.videos.push(v);
+            added.videos++;
+        });
+
+        // 2) 关系边：按 source|target|label 去重（不同设备生成的 edge id 不一致，不能用 id）
+        payload.relationsEdges = payload.relationsEdges || [];
+        var seenEdge = {};
+        payload.relationsEdges.forEach(function (e) {
+            seenEdge[String(e.source || '') + '>' + String(e.target || '') + '>' + String(e.label || '')] = true;
+        });
+        (remote.relationsEdges || []).forEach(function (e) {
+            if (!e) return;
+            var k = String(e.source || '') + '>' + String(e.target || '') + '>' + String(e.label || '');
+            if (seenEdge[k]) return;
+            seenEdge[k] = true;
+            payload.relationsEdges.push(e);
+            added.edges++;
+        });
+
+        // 3) 分类：按 id 合并，成员取并集
+        payload.categories = payload.categories || [];
+        var catIndex = {};
+        payload.categories.forEach(function (c) { if (c && c.id) catIndex[String(c.id)] = c; });
+        (remote.categories || []).forEach(function (c) {
+            if (!c || !c.id) return;
+            var id = String(c.id);
+            var localCat = catIndex[id];
+            if (!localCat) {
+                payload.categories.push(c);
+                catIndex[id] = c;
+                added.categories++;
+                return;
+            }
+            var seenMember = {};
+            (localCat.videoIds || []).forEach(function (x) { seenMember[String(x)] = true; });
+            var mergedIds = (localCat.videoIds || []).slice();
+            (c.videoIds || []).forEach(function (x) {
+                if (!seenMember[String(x)]) { seenMember[String(x)] = true; mergedIds.push(x); }
+            });
+            localCat.videoIds = mergedIds;
+        });
+
+        // 4) 图谱：本地没有的键直接用线上的
+        payload.graph = payload.graph || {};
+        Object.keys(remote.graph || {}).forEach(function (k) {
+            if (typeof payload.graph[k] === 'undefined') {
+                payload.graph[k] = remote.graph[k];
+                added.graph++;
+            }
+        });
+
+        // 5) 管理员设置：本地为空时用线上的
+        if (!payload.settings || !payload.settings.videoApiUrl) {
+            payload.settings = Object.assign({}, remote.settings || {}, payload.settings || {});
+        }
+
+        if (added.videos || added.edges || added.categories || added.graph) {
+            log('合并线上数据：新增 ' + added.videos + ' 条内容 / ' + added.edges + ' 条关系 / ' +
+                added.categories + ' 个分类 / ' + added.graph + ' 组图谱（不会被本机覆盖掉）');
+        } else {
+            log('线上数据已全部包含在本次发布中，无需合并');
+        }
+
+        payload.counts = payload.counts || {};
+        payload.counts.videos = payload.videos.length;
+        payload.counts.edges = payload.relationsEdges.length;
+        payload.counts.categories = payload.categories.length;
+        payload.counts.graphKeys = Object.keys(payload.graph).length;
+        payload.merged = added;
+        return payload;
+    }
+
+    /**
+     * 发布后自检：data.json 里引用的 covers/ 文件在仓库里是否真的存在。
+     * 之前出现过「data.json 引用了 443 张 covers/xxx.webp，但仓库里 covers/ 是空的」，
+     * 结果所有封面 404；这个检查会直接把缺失数量报出来。
+     */
+    async function auditCoverFiles(cfg, payload) {
+        var need = {};
+        var referenced = 0;
+        (payload.videos || []).forEach(function (v) {
+            var c = v && v.cover;
+            if (typeof c === 'string' && c.indexOf('covers/') === 0) {
+                need[c.split('/').pop()] = true;
+                referenced++;
+            }
+        });
+        var unique = Object.keys(need).length;
+        if (!unique) return { referenced: 0, unique: 0, missing: 0 };
+        try {
+            var res = await fetch('https://api.github.com/repos/' + cfg.repo + '/contents/covers?ref=' +
+                encodeURIComponent(cfg.branch), {
+                headers: { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json' },
+                cache: 'no-store'
+            });
+            if (!res.ok) return { referenced: referenced, unique: unique, missing: -1, error: 'HTTP ' + res.status };
+            var list = await res.json();
+            var have = {};
+            (Array.isArray(list) ? list : []).forEach(function (it) { if (it && it.name) have[it.name] = true; });
+            var missing = Object.keys(need).filter(function (n) { return !have[n]; }).length;
+            return { referenced: referenced, unique: unique, missing: missing };
+        } catch (e) {
+            return { referenced: referenced, unique: unique, missing: -1, error: e.message };
+        }
+    }
 
     async function publish(opts) {
         opts = opts || {};
@@ -673,20 +886,23 @@
                     remoteAt = Number(fetched.payload.updatedAt) || 0;
                 }
                 var appliedAt = Number(lsGet(LS.appliedAt, '0')) || 0;
-                // 线上比本地已知版本新，且本地还没同步过这份新数据 → 警告
+                // 线上比本地已知版本新：以前这里直接抛 REMOTE_NEWER 阻断发布，
+                // 结果是「点了发布没反应 / 报错」，用户只能反复点、反复覆盖。
+                // 现在改成不阻断，交给下面的 mergeRemotePayload 自动并集合并。
                 if (remoteAt && remoteAt > appliedAt && !opts.force) {
-                    var e = new Error('REMOTE_NEWER');
-                    e.remoteUpdatedAt = remoteAt;
-                    throw e;
+                    log('线上有更新的版本（' + formatTime(remoteAt) + '），本次发布会自动合并线上内容，不会覆盖掉');
                 }
             } catch (err) {
-                if (err && err.message === 'REMOTE_NEWER') throw err;
                 // 拉取失败（比如 data.json 还不存在）不阻塞发布
                 log('发布前检查线上数据失败，继续发布：' + err.message);
             }
         }
 
         var payload = await buildPayload();
+
+        // 先与线上并集合并，再外置封面：多端发布不会互相覆盖，
+        // 线上独有的条目（另一台设备加的内容）会被保留下来
+        payload = await mergeRemotePayload(payload, cfg, opts);
 
         // 新增内容里的 base64 封面先压成独立文件（covers/<id>.webp），
         // 否则每加一条内容 data.json 就会再膨胀几十 KB，迟早重新变成 10MB 级
@@ -834,6 +1050,15 @@
             purged = purgeRes.ok;
         } catch (e) {}
 
+        // 封面完整性自检：避免「data.json 引用了 covers/，但文件没传上去」导致整站破图
+        var coverAudit = await auditCoverFiles(cfg, payload);
+        if (coverAudit.missing > 0) {
+            warn('封面文件缺失：data.json 引用了 ' + coverAudit.unique + ' 个 covers/ 文件，仓库里缺 ' +
+                coverAudit.missing + ' 个（访客会看到破图，需要把 covers 目录补传）');
+        } else if (coverAudit.missing === 0 && coverAudit.unique) {
+            log('封面自检通过：' + coverAudit.unique + ' 个 covers/ 文件全部存在');
+        }
+
         return {
             updatedAt: payload.updatedAt,
             videos: payload.videos.length,
@@ -843,6 +1068,8 @@
             sizeKB: Math.round(sizeBytes / 1024),
             strippedCovers: strippedCovers,
             covers: coverRes.changed,
+            coverAudit: coverAudit,
+            merged: payload.merged || null,
             purged: purged
         };
     }
@@ -956,9 +1183,10 @@
             '  <div class="kbsync-row"><label>数据文件路径</label><input id="kbsync-path" value="' + cfg.path + '"></div>',
             '  <div class="kbsync-row"><label>GitHub Token（fine-grained，仅该仓库 Contents 读写；只存本机浏览器）</label><input id="kbsync-token" type="password" placeholder="github_pat_..." value="' + cfg.token + '"></div>',
             '  <div class="kbsync-btns">',
-            '    <button class="kbsync-btn-primary" id="kbsync-publish">发布到线上</button>',
+            '    <button class="kbsync-btn-primary" id="kbsync-publish">发布到线上（自动合并）</button>',
             '    <button class="kbsync-btn-warn" id="kbsync-pull">从线上拉取并覆盖本地</button>',
             '    <button class="kbsync-btn-ghost" id="kbsync-check">检测线上更新</button>',
+            '    <button class="kbsync-btn-ghost" id="kbsync-maint">开启维护模式</button>',
             '    <button class="kbsync-btn-ghost" id="kbsync-save">仅保存配置</button>',
             '    <button class="kbsync-btn-danger" id="kbsync-clear">清除 Token</button>',
             '    <button class="kbsync-btn-ghost" id="kbsync-close">关闭</button>',
@@ -1077,39 +1305,115 @@
         mask.querySelector('#kbsync-publish').onclick = async function () {
             var c = readForm();
             if (!c.token) { toast('请先填写 GitHub Token', 'error'); writeLog('未填写 Token，无法发布'); return; }
-            if (!confirm('将把本机 ' + (await getStatus()).localCount + ' 条内容发布到线上，覆盖仓库里的 ' + c.path + '。确定继续？')) return;
+            var st0 = await getStatus();
+            if (!confirm('将把本机 ' + st0.localCount + ' 条内容发布到线上（会自动并入线上已有的其他内容，不会覆盖掉），确定继续？')) return;
             setBusy(true);
             writeLog('正在发布…');
             try {
                 var r = await publish({});
                 writeLog('发布成功：' + r.videos + ' 条内容 / ' + r.categories + ' 个分类 / ' +
                     r.edges + ' 条关系 / ' + r.graphKeys + ' 组图谱，体积 ' + r.sizeKB + ' KB');
+                if (r.merged && (r.merged.videos || r.merged.edges || r.merged.categories || r.merged.graph)) {
+                    writeLog('已保住线上其他设备加的内容：' + r.merged.videos + ' 条内容 / ' + r.merged.edges +
+                        ' 条关系 / ' + r.merged.categories + ' 个分类 / ' + r.merged.graph + ' 组图谱');
+                }
+                if (r.coverAudit) {
+                    if (r.coverAudit.missing > 0) {
+                        writeLog('⚠ 封面缺 ' + r.coverAudit.missing + ' 个文件（共引用 ' + r.coverAudit.unique +
+                            ' 个），访客会看到破图 → 需要补传 covers 目录');
+                    } else if (r.coverAudit.missing === 0) {
+                        writeLog('封面自检：' + r.coverAudit.unique + ' 个 covers/ 文件全部存在');
+                    } else {
+                        writeLog('封面自检失败（' + (r.coverAudit.error || '未知错误') + '），不影响数据发布');
+                    }
+                }
                 if (r.strippedCovers) writeLog('注意：体积过大，已剔除 ' + r.strippedCovers + ' 个 base64 封面');
                 writeLog('jsDelivr 缓存刷新：' + (r.purged ? '成功' : '未执行（不影响 Pages 与 raw 源）'));
                 toast('发布成功：' + r.videos + ' 条内容已上线', 'success');
                 refreshStatus();
             } catch (e) {
-                if (e && e.message === 'REMOTE_NEWER') {
-                    writeLog('线上版本（' + formatTime(e.remoteUpdatedAt) + '）比本机更新。请先点「从线上拉取并覆盖本地」合并后再发布；确实要用本机覆盖则再点一次发布。');
-                    if (confirm('线上数据比本机新。仍要用本机数据覆盖线上吗？')) {
-                        writeLog('已确认强制覆盖，重新发布…');
-                        try {
-                            var r2 = await publish({ force: true, skipRemoteCheck: true });
-                            writeLog('强制发布成功：' + r2.videos + ' 条内容');
-                            toast('已强制发布 ' + r2.videos + ' 条内容', 'success');
-                            refreshStatus();
-                        } catch (e2) {
-                            writeLog('强制发布失败：' + e2.message);
-                            toast('发布失败：' + e2.message, 'error');
-                        }
-                    }
-                } else {
-                    writeLog('发布失败：' + e.message);
-                    toast('发布失败：' + e.message, 'error');
-                }
+                writeLog('发布失败：' + e.message);
+                toast('发布失败：' + e.message, 'error');
             }
             setBusy(false);
         };
+
+        // ---- 维护模式开关（只有开发者模式能看到这个按钮） ----
+        var maintBtn = mask.querySelector('#kbsync-maint');
+        var refreshMaintBtn = function () {
+            var on = false;
+            try { on = JSON.parse(localStorage.getItem('kbMaintenance') || '{}').enabled === true; } catch (e) {}
+            maintBtn.textContent = on ? '关闭维护模式（当前：已开启）' : '开启维护模式';
+            maintBtn.style.background = on ? '#dc2626' : '';
+            maintBtn.style.color = on ? '#fff' : '';
+        };
+        refreshMaintBtn();
+        maintBtn.onclick = async function () {
+            var c = readForm();
+            if (!c.token) { toast('请先填写 GitHub Token', 'error'); writeLog('未填写 Token，无法切换维护模式'); return; }
+            var on = false;
+            try { on = JSON.parse(localStorage.getItem('kbMaintenance') || '{}').enabled === true; } catch (e) {}
+            if (!on && !confirm('开启后，所有普通访客打开本站只会看到维护提示（你自己在开发者模式下不受影响）。确定开启？')) return;
+            setBusy(true);
+            writeLog(on ? '正在关闭维护模式…' : '正在开启维护模式…');
+            try {
+                var m = await setMaintenance(!on);
+                writeLog((m.enabled ? '维护模式已开启' : '维护模式已关闭') + '（' + formatTime(m.updatedAt) + '）');
+                toast(m.enabled ? '维护模式已开启' : '维护模式已关闭', 'success');
+                refreshMaintBtn();
+            } catch (e) {
+                writeLog('维护模式切换失败：' + e.message);
+                toast('切换失败：' + e.message, 'error');
+            }
+            setBusy(false);
+        };
+    }
+
+    /**
+     * 页面上「开启维护模式」复选框（只在开发者模式下渲染出来，游客看不到）。
+     * 状态以仓库里的 maintenance.json 为准，本地缓存只做首屏判断。
+     */
+    function bindMaintenanceToggle() {
+        var cb = document.getElementById('maintenance-mode-toggle');
+        if (!cb || cb._kbsyncBound) return;
+        cb._kbsyncBound = true;
+        var hint = document.getElementById('maintenance-status-hint');
+        var setHint = function (text) { if (hint) hint.textContent = text; };
+        var label = function (on) {
+            return on ? '当前：维护模式已开启（普通访客只看到维护提示）' : '当前：正常开放';
+        };
+
+        try { cb.checked = JSON.parse(localStorage.getItem('kbMaintenance') || '{}').enabled === true; } catch (e) {}
+        setHint(label(cb.checked));
+
+        getMaintenance().then(function (m) {
+            cb.checked = !!m.enabled;
+            setHint(label(!!m.enabled));
+        }).catch(function () { /* 读不到就沿用缓存 */ });
+
+        cb.addEventListener('change', async function () {
+            var on = cb.checked;
+            if (on && !confirm('开启后，所有普通访客打开本站只会看到维护提示（你自己在开发者模式下不受影响）。确定开启？')) {
+                cb.checked = false;
+                return;
+            }
+            if (!on && !confirm('关闭维护模式，网站立即对所有人开放。确定？')) {
+                cb.checked = true;
+                return;
+            }
+            cb.disabled = true;
+            setHint('正在切换维护模式…');
+            try {
+                var m = await setMaintenance(on);
+                setHint(label(m.enabled));
+                toast(m.enabled ? '维护模式已开启' : '维护模式已关闭', 'success');
+            } catch (e) {
+                cb.checked = !on;
+                setHint('切换失败：' + e.message);
+                toast('切换失败：' + e.message, 'error');
+            }
+            cb.disabled = false;
+        });
     }
 
     function injectAdminButton() {
@@ -1130,6 +1434,7 @@
     async function init(opts) {
         opts = opts || {};
         injectAdminButton();
+        bindMaintenanceToggle();
         if (opts.autoSync === false) return null;
 
         // 本地空库（新设备 / 新浏览器）先给提示，避免用户以为网站坏了
@@ -1201,6 +1506,8 @@
         fingerprint: fingerprint,
         getConfig: getConfig,
         setConfig: setConfig,
+        setMaintenance: setMaintenance,
+        getMaintenance: getMaintenance,
         openPanel: openPanel,
         toast: toast,
         formatTime: formatTime

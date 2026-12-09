@@ -78,6 +78,7 @@ class FloatCrawler {
 
         document.getElementById('float-crawler-close')?.addEventListener('click', () => this.closePanel());
         document.getElementById('float-crawler-paste-url')?.addEventListener('click', () => this.pasteUrlFromClipboard());
+        document.getElementById('float-crawler-open-bili')?.addEventListener('click', () => this.openBilibili());
         document.getElementById('float-crawler-use-current')?.addEventListener('click', () => this.useCurrentPageHint());
 
         document.getElementById('float-crawler-crawl-video')?.addEventListener('click', () => {
@@ -203,6 +204,25 @@ class FloatCrawler {
         } catch (error) {
             this.uiManager.showError('无法读取剪贴板，请手动粘贴链接');
         }
+    }
+
+    /**
+     * 从知识库页面直接打开 B 站投稿页。
+     * 关键：用固定窗口名打开，这样这个 B 站标签的 window.opener 始终指向知识库页，
+     * 爬完可以直接 postMessage 回来，不需要再新开标签；重复点击会复用同一个标签，
+     * 不会越开越多。之前用户手动打开 B 站页时 opener 为 null，只能回退到新开窗口。
+     */
+    openBilibili() {
+        var url = localStorage.getItem('videoApiUrl') || 'https://space.bilibili.com/1939904826/upload/video';
+        var win = null;
+        try { win = window.open(url, 'kb_bili_crawler'); } catch (e) { win = null; }
+        if (!win) {
+            this.uiManager.showError('浏览器拦截了弹窗，请允许本站弹出窗口后重试');
+            return;
+        }
+        try { win.focus(); } catch (e) { /* 跨域时 focus 可能被拒，忽略 */ }
+        this.setStatus('已打开 B 站页面：在那边爬取完成后，数据会直接回到本页，不会再开新标签。');
+        this.uiManager.showSuccess('已打开 B 站页面（同一个标签复用）');
     }
 
     useCurrentPageHint() {

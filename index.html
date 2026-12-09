@@ -11,6 +11,60 @@
     <link rel="preconnect" href="https://i2.hdslb.com" crossorigin>
 </head>
 <body>
+    <!-- 维护模式遮罩：默认隐藏；maintenance.json 里 enabled=true 时覆盖全站。
+         必须放在 body 最前面并由内联脚本判断，避免访客先看到半加载的内容。 -->
+    <div id="kb-maintenance" class="kb-maintenance" hidden>
+        <div class="kb-maint-card">
+            <div class="kb-maint-icon">🛠</div>
+            <h1 class="kb-maint-title">网站维护中</h1>
+            <p class="kb-maint-msg" id="kb-maint-msg">该网站正在维护，请稍等，或联系 B 站「比翼苍穹」</p>
+            <p class="kb-maint-hint">维护完成后刷新本页即可继续访问</p>
+            <p class="kb-maint-time" id="kb-maint-time"></p>
+        </div>
+    </div>
+    <script>
+    (function () {
+        var overlay = document.getElementById('kb-maintenance');
+        function showMaint(data) {
+            if (!overlay) return;
+            var msg = document.getElementById('kb-maint-msg');
+            var time = document.getElementById('kb-maint-time');
+            if (msg && data && data.message) msg.textContent = data.message;
+            if (time) {
+                if (data && data.updatedAt) {
+                    try { time.textContent = '开启时间：' + new Date(data.updatedAt).toLocaleString(); } catch (e) {}
+                } else { time.textContent = ''; }
+            }
+            overlay.hidden = false;
+            try { document.body.style.overflow = 'hidden'; } catch (e) {}
+        }
+        function hideMaint() {
+            if (!overlay) return;
+            overlay.hidden = true;
+            try { document.body.style.overflow = ''; } catch (e) {}
+        }
+        // 管理员（本机已开启开发者模式）直接放行，自己不会被关在维护页外面
+        try { if (localStorage.getItem('developerMode') === 'true') return; } catch (e) {}
+        // 先看本地缓存：维护是长期状态，第二次起同步命中，零闪烁
+        var cached = null;
+        try { cached = JSON.parse(localStorage.getItem('kbMaintenance') || 'null'); } catch (e) {}
+        if (cached && cached.enabled) showMaint(cached);
+        // 再拉最新状态（小文件，3 秒超时；失败就沿用缓存）
+        var ctrl = window.AbortController ? new AbortController() : null;
+        var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 3000) : null;
+        var opts = { cache: 'no-store' };
+        if (ctrl) opts.signal = ctrl.signal;
+        fetch('maintenance.json?t=' + Date.now(), opts).then(function (r) {
+            if (timer) clearTimeout(timer);
+            return r.ok ? r.json() : null;
+        }).then(function (data) {
+            if (timer) clearTimeout(timer);
+            if (!data || typeof data.enabled === 'undefined') return;
+            try { localStorage.setItem('kbMaintenance', JSON.stringify(data)); } catch (e) {}
+            if (data.enabled) showMaint(data); else hideMaint();
+        }).catch(function () { if (timer) clearTimeout(timer); });
+    })();
+    </script>
     <header class="header">
         <div class="container">
             <h1 class="site-title">比翼苍穹考据整理网站</h1>
@@ -121,6 +175,11 @@
                             <input type="checkbox" id="float-crawler-toggle-setting">
                             开启本站 B 站爬取悬浮窗
                         </label>
+                        <label class="float-crawler-setting-label" id="maintenance-setting-row">
+                            <input type="checkbox" id="maintenance-mode-toggle">
+                            开启维护模式（普通访客只看到维护提示，管理员不受影响）
+                        </label>
+                        <p class="api-section-hint" id="maintenance-status-hint"></p>
                         <div class="api-setting">
                             <label for="kb-bookmarklet-url">知识库地址（导入目标）</label>
                             <input type="text" id="kb-bookmarklet-url" placeholder="index.html 的完整 URL 或 file:/// 路径">
@@ -362,6 +421,7 @@
                     <input type="url" id="float-crawler-url" placeholder="粘贴 B 站页面链接，如空间投稿页、搜索结果页">
                     <div class="float-crawler-url-actions">
                         <button type="button" id="float-crawler-paste-url" class="btn btn-secondary btn-sm">粘贴链接</button>
+                        <button type="button" id="float-crawler-open-bili" class="btn btn-primary btn-sm">打开B站</button>
                         <button type="button" id="float-crawler-use-current" class="btn btn-secondary btn-sm">使用说明</button>
                     </div>
                 </div>
